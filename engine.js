@@ -28,6 +28,10 @@
          (where each photo may contribute, half size), 'shine' (opts.tame: glare maps), 'lines'
          (where each photo's moved antennae/legs were left out: its weight multiplier, half size).
          noLines: skip the moving antennae and legs step (movedLines), for tests.
+         noRehearse: skip the rehearsal that chooses a pair's base photo (the first guess stays), for tests.
+         ref: 1-based number of the photo to use as the reference (the base the others are fitted
+         to), instead of the engine's own choice. The reference's own pixels are never refused,
+         so this is the photo whose sharp part is kept whole (say, the one with the eyes sharp).
    ref: 1-based number of the reference photo (the stack has its geometry and EXIF).  */
 (function (root) {
   'use strict';
@@ -218,11 +222,13 @@
       const v = centreFocus[i];
       if (v > best) { best = v; ref = i; }
     }
+    const refAsked = Number.isInteger(opts.ref) && opts.ref >= 1 && opts.ref <= n;
+    if (refAsked) ref = opts.ref - 1;
     const refPos = order.indexOf(ref);
     const repeating = repeatS.some(v => v > REPEAT);
     const big = Math.max(W, H);
     if (repeating) say('repeating texture in view (a mesh?): lined up from features only');
-    say(`focus order ${order.map(o => o + 1).join(' ')}, reference photo ${ref + 1}`);
+    say(`focus order ${order.map(o => o + 1).join(' ')}, reference photo ${ref + 1}${refAsked ? ' (as asked)' : ''}`);
     if (peek) peek('order', { order, ref, C: ordInfo.C || null, fiedler: ordInfo.fiedler || null, centreFocus: centreFocus.slice() });
     progress(at('order', 1), 'Working out focus order');
     await tick();
@@ -263,7 +269,7 @@
       const ch = planChoose(cv, P, pw, ph, centreFocus, moment.apart, !!opts.keepAll, srcPx, ref);
       P.length = 0;
       if (opts.onDebug) opts.onDebug('plan', { ref0: ref, ref: ch.ref, score: ch.score.slice(), A: ch.A.map(r => Array.from(r)), use: ch.use.slice(), left: ch.left.slice(), gains: ch.gains.slice(), kept: ch.kept });
-      if (ch.ref >= 0 && ch.ref !== ref) {
+      if (ch.ref >= 0 && ch.ref !== ref && !refAsked) {
         // every line-up re-based on the new reference (each was fine-tuned against the old one)
         const Hi = inv3(Hs[ch.ref]);
         for (let i = 0; i < n; i++) Hs[i] = i === ch.ref ? eye3() : mul3(Hi, Hs[i]);
@@ -273,6 +279,45 @@
       }
       for (const l of ch.left) { keep[l.i] = false; why[l.i] = l.why; }
       if (ch.left.length) say(`plan: using ${ch.use.length} of ${cand.length} photos (${ch.use.map(i => i + 1).join(' ')}), chosen before the full-size work`);
+    }
+    // ---------- 3a'. the rehearsal: with two photos in play, the base photo is chosen by trying both (see "the rehearsal") ----------
+    if (!refAsked && !opts.noRehearse) {
+      const inPlay = [...Array(n).keys()].filter(i => keep[i]);
+      if (inPlay.length === 2) {
+        const RP = Object.assign({ side: REH_SIDE, clear: REH_CLEAR }, opts.rehearse || {});
+        const rs = Math.min(1, RP.side / Math.max(W, H)), rw = Math.max(16, Math.round(W * rs)), rh = Math.max(16, Math.round(H * rs));
+        const other = inPlay[0] === ref ? inPlay[1] : inPlay[0];
+        const rehearse = async (c, quick = false) => {
+          const j = c === ref ? other : ref;
+          const rr = await each('rehearse', [{ gr: gd[c], gm: gd[j], Hm: c === ref ? Hs[j] : inv3(Hs[c]), W, H, rw, rh, pre, mask: maskP, repeating, wantRef: true, quick }]);
+          const sc = rehearsalScore(cv, rr[0].fr, rr, Math.ceil(rw / 2), Math.ceil(rh / 2));
+          // a photo from another moment has to lose clearly less still (as in the plan)
+          const e = { loss: sc.loss + (moment.apart[c] ? REH_CLEAR[0] : 0), raw: sc.loss, more: sc.more[0] };
+          if (opts.onDebug) e.maps = { qw: Math.ceil(rw / 2), qh: Math.ceil(rh / 2), fr: rr[0].fr, others: [{ photo: j, f: rr[0].f, u: rr[0].u, share: rr[0].share || 0 }] };
+          return e;
+        };
+        // A quick look first: the first guess with no local correction, which can only lose more.
+        // If even that loses too little for a switch to clear the bar (most pairs), it stays.
+        const glance = RP.clear[0] > 0 ? await rehearse(ref, true) : null;
+        let e0 = glance, eb = null;
+        if (!glance || glance.raw >= RP.clear[0]) {
+          e0 = await rehearse(ref);
+          // the other photo is rehearsed only if it holds enough of what the first guess loses to
+          // clear the bar (it can win back at most what it holds)
+          if (e0.more >= Math.max(RP.clear[0], (1 - RP.clear[1]) * e0.raw)) eb = await rehearse(other);
+        }
+        const sw = !!eb && e0.loss - eb.loss >= RP.clear[0] && eb.loss <= RP.clear[1] * e0.loss;
+        if (opts.onDebug) opts.onDebug('rehearse', { ref0: ref, ref: sw ? other : ref, glance: glance ? glance.raw : null,
+          tried: [[ref, e0], [other, eb]].filter(x => x[1] && x[1] !== glance).map(([c, e]) => ({ photo: c, loss: e.raw, more: [[c === ref ? other : ref, e.more]], maps: e.maps })) });
+        const pc = v => (Math.round(v * 10000) / 100) + '%';
+        if (sw) {
+          // the line-up the other way round is the same line-up, inverted
+          Hs[ref] = inv3(Hs[other]); Hs[other] = eye3();
+          inl[ref] = inl[other]; inl[other] = 9999; eccOk[ref] = eccOk[other]; eccOk[other] = true; rough[ref] = rough[other]; rough[other] = false;
+          say(`base photo ${other + 1}: rehearsed in miniature, ${pc(e0.raw)} of the sharp detail goes soft in patches on photo ${ref + 1}, ${pc(eb.raw)} on photo ${other + 1}`);
+          ref = other;
+        } else if (eb) say(`base photo ${ref + 1} stays: rehearsed in miniature, ${pc(e0.raw)} of the sharp detail goes soft in patches on it, ${pc(eb.raw)} on photo ${other + 1}: not clearly less`);
+      }
     }
     gd.length = 0;
     // photos left out so far are done with: their parked copies are freed now
@@ -348,7 +393,7 @@
     // by whoever does the work
     const refKey = runId + ':ref';
     progress(at('prep', 1), 'Correcting movement');
-    const fjobs = order.filter(c => c !== ref && keep[c]).map(cur => ({ cur, wg: wg[cur], wm: wmask[cur], img: warped[cur], wgRef: wg[ref], wmRef: wmask[ref], key: refKey, W, H, hw, hh, peek: !!peek }));
+    const fjobs = order.filter(c => c !== ref && keep[c]).map(cur => ({ cur, wg: wg[cur], wm: wmask[cur], img: warped[cur], wgRef: wg[ref], wmRef: wmask[ref], key: refKey, W, H, hw, hh, repeating, peek: !!peek }));
     const fres = await each('flow', fjobs, (k, r, j) => {
       progress(at('flow', k / fjobs.length), 'Correcting movement');
       if (peek && r) { peek('flow', { cur: fjobs[j].cur, W, H, grid: r.grid, share: r.share, nccG: r.nccG, nccF: r.nccF, accepted: r.accepted, trust: peekThumb(r.trust, hw, hh, 1, 200), disG: r.disG || null, disF: r.disF || null }); r.grid = r.disG = r.disF = null; }
@@ -549,6 +594,68 @@
   const PLAN_GAIN = 0.005;          // a photo is taken in only if it adds this share of the sharp detail
   const PLAN_TIE = 0.03;            // references keeping within this share of the best are equal: the sharpest centre wins (0.01 cost 0.2-0.4 dB on synthetic bursts: a switch is only worth it when clearly better)
   const PLAN_APART = 0.03;          // a photo from another moment is the reference only if it keeps this much more
+
+  /* ---------- the rehearsal: the base photo of a pair, chosen by trying both ----------
+     The base (reference) photo is special: its own pixels are never refused, and the other
+     photo has to be carried over to its view, which loses whatever cannot be lined up there (a
+     head that turned, legs and antennae that moved, parts that stand proud of the surface and
+     are seen from a different angle). So the best base is the photo that holds, sharp, the
+     parts the other cannot hand over: the one the stack LOSES THE LEAST on. That cannot be read
+     off a photo; it shows only when the stack is tried. So it is tried, in miniature: the other
+     photo is lined up to the candidate and corrected locally exactly as the full-size work would
+     (the same flow, two-way check, gate and agreement test, at REH_SIDE), and what each spot of
+     the frame could then be given is compared with the sharper of the two photos there.
+     Detail that ends up clearly softer than it could be is lost; and it counts by how much of
+     its neighbourhood is lost with it (REH_PATCH, REH_DENSE), because a part gone soft as a
+     whole (a face, a leg) is what shows, while specks neither base could keep (glints that
+     change with the view, noise) are scattered thin and are the same loss either way. The share
+     of the frame's sharp detail lost in patches is that candidate's loss.
+     The first guess (the sharpest centre) gets a quick look first, with no local correction
+     (which can only lose more); if even that loses too little to matter (most pairs), it stays
+     and nothing more is done. Otherwise it is rehearsed in full, then the other photo if it
+     holds enough of what the first loses, and the other becomes the base if the stack loses
+     clearly less on it (REH_CLEAR).
+     Two photos in play only. With three or more the plan chooses (its scores are made at 320 px
+     before any local correction, which is why it cannot do this job for a pair: a beetle's head
+     13 px out of line at full size is under a pixel there, and the body-sharp and eye-sharp
+     photos of 6 Dec 2026 scored 95.7% and 95.3%, a tie). The rehearsal was tried on bigger
+     stacks too (7 Dec 2026): of the two synthetic bursts it would have re-based, one came out
+     0.5 dB worse than leaving it and one visibly worse (a blotch, an uncovered edge), so there
+     it is not used; which base a big stack should have needs real bursts to settle. */
+  const REH_SIDE = 800;             // the rehearsal's long side in pixels
+  const REH_PATCH = 0.03;           // the neighbourhood a patch is judged over: blur sigma, as a share of the long side
+  const REH_DENSE = [0.25, 0.6];    // share of a neighbourhood's sharp detail lost: from not a patch to fully one
+  // The other photo becomes the base only if the stack loses clearly less on it: by this share of
+  // the frame's sharp detail (lost in patches) AND to at most this fraction of the first guess's
+  // loss. On 21 test pairs (18 synthetic with a known answer, 3 real; 7 Dec 2026) the three
+  // that should switch differ by 0.48-3 points, every other by 0.03 or less. (Counting all lost
+  // detail instead of patches, the lower loss was the wrong base in 4 of the 18 synthetic
+  // pairs, by 1 to 2.4 dB each.)
+  const REH_CLEAR = [0.0015, 0.5];
+
+  /** What a candidate base loses. fr: the candidate's own sharpness; others: each other photo's
+      sharpness (f) and what it may contribute (u, 0..1), all in the candidate's view (qw x qh).
+      Returns the share of the frame's sharp detail lost in patches (see REH_PATCH) and, per
+      other photo, how much of that would be won back if that photo's own detail could all be
+      used (the most that making it the base could gain). */
+  function rehearsalScore(cv, fr, others, qw, qh) {
+    const N = fr.length, Fm = Float32Array.from(fr), cap = Float32Array.from(fr);
+    for (const o of others) { const f = o.f, u = o.u; for (let k = 0; k < N; k++) { const v = f[k]; if (v > Fm[k]) Fm[k] = v; const c = v * u[k]; if (c > cap[k]) cap[k] = c; } }
+    const T = pct(Fm, 0.9, 3) || 1e-9, w = new Float32Array(N); let sum = 0;
+    for (let k = 0; k < N; k++) { const v = Fm[k] >= 0.02 * T ? Math.min(1, Fm[k] / T) : 0; w[k] = v; sum += v; }
+    sum = sum || 1;
+    const sig = Math.max(1, REH_PATCH * Math.max(qw, qh)), blur = (a) => { const m = cv.matFromArray(qh, qw, cv.CV_32F, a); cv.GaussianBlur(m, m, new cv.Size(0, 0), sig, sig); const o = Float32Array.from(m.data32F); m.delete(); return o; };
+    const wB = blur(w), lost = new Float32Array(N);
+    // lost in patches: each spot's lost detail counts by how much of its neighbourhood's detail is lost with it
+    const patchy = (C, extra) => {
+      for (let k = 0; k < N; k++) { if (!w[k]) { lost[k] = 0; continue; } let c = C[k]; if (extra && extra[k] > c) c = extra[k]; lost[k] = w[k] * (1 - planValue(c / Fm[k])); }
+      const lB = blur(lost); let s = 0;
+      for (let k = 0; k < N; k++) if (lost[k]) s += lost[k] * smooth01(lB[k] / (wB[k] + 1e-6), REH_DENSE[0], REH_DENSE[1]);
+      return s / sum;
+    };
+    const loss = patchy(cap, null);
+    return { loss, more: others.map(o => loss > 0 ? loss - patchy(cap, o.f) : 0) };
+  }
 
   /** How much of a spot's best sharpness `q` (0..1, a ratio of focus measures) counts as kept. */
   function planValue(q) { return q <= PLAN_LO ? 0 : q >= PLAN_HI ? 1 : Math.log(q / PLAN_LO) / Math.log(PLAN_HI / PLAN_LO); }
@@ -1329,7 +1436,7 @@
   /** Farneback at reduced size on defocus-equalised images, then masked normalised-convolution
       smoothing (mirrors stacker.py). Returns the flow at that working size (fs, in its own
       pixels) and the two-way check (fb); flowField() gives it at full size, band by band. */
-  function denseFlow(cv, rc, movG, mask) {
+  function denseFlow(cv, rc, movG, mask, repeating = false) {
     const W = rc.W, H = rc.H, s = rc.s;
     const a = rc.a, b = flowPrep(cv, movG, s);
     const fs = new cv.Mat(), bs = new cv.Mat();
@@ -1344,11 +1451,17 @@
       FB[i] = Math.min(1, Math.max(0, 1 - (e - 1) / 2));
     }
     bw.delete();
-    // smoothness check: real parallax and body shifts change gently across the frame;
-    // flow that ripples (locked onto different cells of a repeating mesh from place to
-    // place) passes the two-way check but bends straight threads into waves
-    const rip = flowRipple(cv, fs);
-    for (let i = 0; i < FB.length; i++) FB[i] *= Math.min(1, Math.max(0, 1 - (rip[i] - 0.08) / 0.12));
+    // smoothness check: flow that ripples (locked onto different cells of a repeating mesh from
+    // place to place) passes the two-way check but bends straight threads into waves. That only
+    // happens with a repeating pattern in view, so the tight limit applies only then. Without
+    // one, a steep but honest correction must pass: a subject standing proud of the surface the
+    // line-up was fitted to is seen from a different angle in each photo, and its correction
+    // changes by 0.3-0.5 px per px across it (beetle on a ledge, 6 Dec 2026: the tight limit
+    // zeroed the whole body's correction, it stayed 13-20 px out, and the sharp half of the
+    // beetle was then refused as "moved"). There only a correction that folds (about 1 px per px)
+    // is stopped; the two-way check and the gate still decide the rest.
+    const rip = flowRipple(cv, fs), [r0, r1] = repeating ? RIPPLE_MESH : RIPPLE_FREE;
+    for (let i = 0; i < FB.length; i++) FB[i] *= Math.min(1, Math.max(0, 1 - (rip[i] - r0) / (r1 - r0)));
     cv.GaussianBlur(fb, fb, new cv.Size(0, 0), 2, 2);
     // confidence: agreement of the blurred images after warping, where the two-way check
     // passes; the flow is smoothed by it (normalised convolution), all at the working size
@@ -1373,6 +1486,9 @@
     return { fs, fb, s, W, H };
   }
 
+  // how fast the correction may change from pixel to pixel (flowRipple: from fully allowed to none):
+  // tight with a repeating pattern in view (mesh scenes ripple at 0.2+), loose otherwise
+  const RIPPLE_MESH = [0.08, 0.20], RIPPLE_FREE = [0.6, 1.0];
   /** How fast a flow field changes from pixel to pixel (px per px, lightly smoothed). */
   function flowRipple(cv, flow) {
     const ch = new cv.MatVector(); cv.split(flow, ch);
@@ -2862,6 +2978,91 @@
       const res = { f: F, b: Uint8Array.from(b8.data), c: C }; b8.delete();
       return res;
     },
+    /** one photo against one candidate base photo, in miniature (see "the rehearsal"): lined up
+        to it and corrected locally as the full-size work would, at REH_SIDE. Returns, at half
+        that size, the photo's sharpness in the candidate's view (f), what it may contribute
+        there (u, 0..1) and, if asked, the candidate's own sharpness (fr). */
+    rehearse(cv, a) {
+      const { W, H, rw, rh, pre } = a, p = rw / W, qw = Math.ceil(rw / 2), qh = Math.ceil(rh / 2);
+      const shrink = (m, w, h, interp) => { const o = new cv.Mat(); cv.resize(m, o, new cv.Size(w, h), 0, 0, interp); return o; };
+      const out = (m) => { const o = shrink(m, qw, qh, cv.INTER_AREA), d = Float32Array.from(o.data32F); o.delete(); return d; };
+      const focusOf = (g8) => { const f = f32(cv, g8), fm = focusMeasure(cv, f, 2); f.delete(); return fm; };   // measured on the <= 1600 px grey, as the plan does
+      // the candidate: its own view, so only shrunk
+      const gr = cv.matFromArray(a.gr.rows, a.gr.cols, cv.CV_8U, a.gr.data);
+      const r8 = shrink(gr, rw, rh, cv.INTER_AREA), rF = f32(cv, r8); r8.delete();
+      const res = {};
+      if (a.wantRef) { const fm = focusOf(gr), fs = shrink(fm, rw, rh, cv.INTER_AREA); fm.delete(); res.fr = out(fs); fs.delete(); }
+      gr.delete();
+      // the photo: shrunk, then lined up at that size (as the plan does), its sharpness and coverage with it
+      const gm = cv.matFromArray(a.gm.rows, a.gm.cols, cv.CV_8U, a.gm.data);
+      const sw = Math.max(8, Math.round(a.gm.cols * p / pre)), sh = Math.max(8, Math.round(a.gm.rows * p / pre));
+      const sx = sw / (W * p), sy = sh / (H * p);
+      const M = cv.matFromArray(3, 3, cv.CV_64F, mul3(mul3([p, 0, 0, 0, p, 0, 0, 0, 1], a.Hm), [1 / (p * sx), 0, 0, 0, 1 / (p * sy), 0, 0, 0, 1]));
+      const warp = (m, interp, border) => { const o = new cv.Mat(); cv.warpPerspective(m, o, M, new cv.Size(rw, rh), interp, border, new cv.Scalar(0)); return o; };
+      const s8 = shrink(gm, sw, sh, cv.INTER_AREA), w8 = warp(s8, cv.INTER_LINEAR, cv.BORDER_REFLECT), mF = f32(cv, w8); s8.delete(); w8.delete();
+      const fm0 = focusOf(gm), fms = shrink(fm0, sw, sh, cv.INTER_AREA); fm0.delete(); gm.delete();
+      let fw = warp(fms, cv.INTER_LINEAR, cv.BORDER_REFLECT); fms.delete();
+      const m0 = unpark(cv, a.mask), cmR = shrink(m0, rw, rh, cv.INTER_NEAREST), ms = shrink(m0, sw, sh, cv.INTER_NEAREST); m0.delete();
+      let cmJ = warp(ms, cv.INTER_NEAREST, cv.BORDER_CONSTANT); ms.delete(); M.delete();
+      const both = new cv.Mat(); cv.bitwise_and(cmR, cmJ, both); cmR.delete();
+      // agreement, as ghostHalf judges it at full size: its blurs (6 and 4 full-size pixels) at this size
+      const sg = Math.max(0.8, 6 * p), sp = Math.max(0.6, 4 * p);
+      const rB = new cv.Mat(); cv.GaussianBlur(rF, rB, new cv.Size(0, 0), sg, sg);
+      const agree = (g) => {
+        const b = new cv.Mat(); cv.GaussianBlur(g, b, new cv.Size(0, 0), sg, sg);
+        const B = b.data32F, R = rB.data32F;
+        for (let i = 0; i < B.length; i++) { const d = Math.abs(B[i] - R[i]); B[i] = Math.min(1, Math.max(0, 1 - (d - 0.06) / 0.06)); }
+        cv.GaussianBlur(b, b, new cv.Size(0, 0), sp, sp);
+        return b;
+      };
+      const plain = agree(mF);
+      if (a.quick) {
+        // the quick look: no local correction, so what the photo may contribute is at its lowest
+        // (plain agreement, twice: once for agreement, once in place of the two-way check)
+        const cover = coverMap(cv, cmJ, rw, rh), U = plain.data32F, C = cover.data32F, FW = fw.data32F;
+        for (let i = 0; i < U.length; i++) { U[i] *= U[i] * C[i]; if (C[i] < 0.999) FW[i] = 0; }
+        res.f = out(fw); res.u = out(plain);
+        [fw, plain, cover, cmJ, rF, rB, mF, both].forEach(m => m.delete());
+        return res;
+      }
+      // the local correction: the same flow, two-way check, gate and acceptance test as the flow task
+      const rc = refCache(cv, rF, qw, qh);
+      const fl = denseFlow(cv, rc, mF, both, !!a.repeating), gate = gateFlow(cv, fl, rc, mF);
+      const A = new cv.Mat(rh, rw, cv.CV_32FC2), AF = A.data32F, F = fl.fs.data32F, Bm = both.data, maxPx = 0.04 * Math.max(rw, rh);
+      let moved = 0, seen = 0;
+      for (let i = 0; i < gate.length; i++) {
+        let u = F[2 * i], v = F[2 * i + 1]; const m = Math.hypot(u, v);
+        if (m > maxPx) { u *= maxPx / m; v *= maxPx / m; }
+        u *= gate[i]; v *= gate[i]; AF[2 * i] = u; AF[2 * i + 1] = v;
+        if (Bm[i]) { seen++; if (u * u + v * v > 0.01) moved++; }
+      }
+      let g2 = null;
+      if (moved > 0) {
+        const cand = remapMat(cv, mF, A, cv.INTER_LINEAR), mH = halfMask(cv, both, rc);
+        const nccG = nccWith(cv, rc, mF, null, mH), nccF = nccWith(cv, rc, cand, null, mH); mH.delete();
+        if (nccF >= nccG + 0.002) {
+          g2 = agree(cand);
+          const f2 = remapMat(cv, fw, A, cv.INTER_LINEAR); fw.delete(); fw = f2;
+          const cf = new cv.Mat(); cmJ.convertTo(cf, cv.CV_32F, 1 / (cmJ.data.some(v => v > 1) ? 255 : 1));
+          const c2 = remapMat(cv, cf, A, cv.INTER_LINEAR); cf.delete();
+          const C = c2.data32F, J = cmJ.data; for (let i = 0; i < J.length; i++) J[i] = C[i] > 0.5 ? 1 : 0; c2.delete();
+          res.share = moved / Math.max(1, seen);
+        }
+        cand.delete();
+      }
+      A.delete(); rc.free(); rF.delete(); rB.delete(); mF.delete(); both.delete();
+      if (!g2) g2 = plain.clone();
+      // what it may contribute: agreement x coverage x trust (two-way check, or plain agreement), as the select task
+      const cover = coverMap(cv, cmJ, rw, rh);
+      // (its sharpness counts only a little inside its own edge)
+      const se = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(5, 5)), er = new cv.Mat(); cv.erode(cmJ, er, se); se.delete();
+      const U = g2.data32F, C = cover.data32F, T = fl.fb.data32F, P = plain.data32F, FW = fw.data32F, J = er.data;
+      for (let i = 0; i < U.length; i++) { U[i] *= C[i] * Math.max(T[i], P[i]); if (!J[i] || C[i] < 0.999) FW[i] = 0; }   // ...where it is fully covered: the eased border is not detail lost
+      er.delete();
+      res.f = out(fw); res.u = out(g2);
+      [fw, g2, cover, plain, cmJ, fl.fs, fl.fb].forEach(m => m.delete());
+      return res;
+    },
     /** one photo's features (AKAZE, on its <= 1600 px grey) */
     features(cv, a) {
       const g = cv.matFromArray(a.g.rows, a.g.cols, cv.CV_8U, a.g.data), m = unpark(cv, a.mask);
@@ -2976,7 +3177,7 @@
       const plain = ghostHalf(cv, rc.blurHalf, curH);
       // the flow stays at its working size (~1100 px); full-size values are made a band of
       // rows at a time, only where they are used
-      const fl = denseFlow(cv, rc, curF, both);
+      const fl = denseFlow(cv, rc, curF, both, !!a.repeating);
       const field = flowField(fl, gateFlow(cv, fl, rc, curF));
       // the corrected grey (to judge the correction by) and the share of the overlap it moves, in
       // one pass; only the parts it moves are resampled

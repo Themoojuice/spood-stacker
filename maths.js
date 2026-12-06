@@ -13,6 +13,9 @@
      progress, which is calibrated to time), so a short stack shows every scene briskly and a long
      one lingers. A scene never ends before the next one's data is in; when the engine runs ahead
      (or reaches the merge) the view catches up.
+     The focus-map scene is the exception: it tours every photo of the stack (the first with
+     the loupe, the rest their focus map alone) and stays up until the tour is done; the scenes
+     after it share what time is left.
    - Continuity: each photo is one object ("sprite") that glides between scenes - filmstrip, focus
      line, match pair, deck, legend - under a camera that drifts and pushes in.
    - Touch: tap to hold the current scene (the stack carries on), swipe right to look back at an
@@ -190,6 +193,12 @@
   function burstSpan(S) { const t = S.photos.filter(p => p && p.taken != null).map(p => p.taken); return t.length > 1 ? (Math.max(...t) - Math.min(...t)) / 1000 : null; }
   const eqOf = (sc, S) => typeof sc.eq === 'function' ? sc.eq(S) : sc.eq;
   const HUD_TOP = 72, HUD_BOTTOM = 34;                 // the glass strips over the picture
+  // The focus-map scene ('read') tours EVERY photo of the stack: the first gets the loupe as well
+  // (READ_FIRST ms), each one after it its focus map alone (the glow sweeps down, then holds), for
+  // READ_GLOW[0]..READ_GLOW[1] ms a photo depending on how long the stack still needs. The scene
+  // stays up until the tour is done, whatever that leaves for the scenes after it (they play
+  // short, or are skipped when the stack finishes first: the reveal never waits).
+  const READ_FIRST = 6200, READ_GLOW = [1500, 3200], READ_SHARE = 0.75;
 
   // frame rate and pixel density (localStorage 'spood-maths-tune' = '{"fps":20,"dpr":1.5}' for tests)
   const TUNE = Object.assign({ fps: 30, idle: 12, dpr: 2 }, (() => { try { return JSON.parse(localStorage.getItem('spood-maths-tune') || '{}'); } catch (e) { return {}; } })());
@@ -277,9 +286,22 @@
       const el = (now - S.t0) / 1000;
       return S.p >= 0.02 && el > 1 ? Math.max(0, el / S.p - el) : null;
     }
+    /** the focus-map tour: ms for the first photo (loupe included, unless the stack is short), ms
+        for each photo after it, and for the whole tour. Worked out once each time the scene comes up. */
+    function readPlan(now) {
+      if (S.readPlan) return S.readPlan;
+      const n = Math.max(1, S.n || S.photos.filter(Boolean).length), R = S.rep ? null : remaining(now);
+      // most of the time the stack still needs goes to this scene, within 1.5-3.2 s a photo
+      const glow = S.rep ? READ_GLOW[1] : R === null ? 2400 : clamp(READ_SHARE * R * 1000 / n, READ_GLOW[0], READ_GLOW[1]);
+      const first = S.rep || glow >= 2200 ? READ_FIRST : glow;     // a short stack: every photo's map, no loupe
+      return (S.readPlan = { n, glow, first, total: first + (n - 1) * glow + 300 });
+    }
+    /** how long scene k plays in a replay */
+    const replayLength = (k, now) => SCENES[k].id === 'read' ? readPlan(now).total : SCENES[k].nominal;
     /** how long scene k should stay up, given e ms already spent on it */
     function planned(k, e, now) {
       const sc = SCENES[k], R = remaining(now);
+      if (sc.id === 'read') return readPlan(now).total;  // until every photo's focus map has been shown
       let D = sc.nominal;
       if (R !== null) {
         let W = 0; for (let j = k; j < SCENES.length; j++) W += SCENES[j].weight;
@@ -296,7 +318,7 @@
       return D;
     }
     function replayStep(now) {
-      const R = S.rep, k = S.auto, e = now - S.autoAt, D = SCENES[k].nominal;
+      const R = S.rep, k = S.auto, e = now - S.autoAt, D = replayLength(k, now);
       R.frac = clamp01((R.before + Math.min(e, D)) / R.total);
       if (k === REVEAL || e < D) return;                 // the reveal ends the replay itself
       let next = k + 1; while (next < REVEAL && !has[SCENES[next].id]()) next++;
@@ -320,7 +342,8 @@
       let next = S.auto + 1;
       while (next < avail && !has[SCENES[next].id]()) next++;
       S.auto = next; S.autoAt = now;
-      S.autoScale = reduced ? 1 : clamp(planned(next, 0, now) / SCENES[next].nominal, 0.5, 1.6);
+      S.readPlan = null;
+      S.autoScale = reduced || SCENES[next].id === 'read' ? 1 : clamp(planned(next, 0, now) / SCENES[next].nominal, 0.5, 1.6);
       S.shown.add(next);
       if (!S.manual) show(next, now, S.autoScale);
     }
@@ -453,10 +476,12 @@
     function replay() {
       if (!S) reset();
       return new Promise(res => {
-        const now = performance.now(), total = SCENES.filter((sc, k) => k === REVEAL || has[sc.id]()).reduce((a, sc) => a + sc.nominal, 0);
+        const now = performance.now();
         if (S.fin && !S.fin.done) S.fin.done = true;
         S.fin = null; S.full = true; S.held = false; S.manual = false;
-        const R = S.rep = { before: 0, total, frac: 0, resolve() { if (S.rep === R) { S.rep = null; S.full = false; } res(); } };
+        const R = S.rep = { before: 0, total: 1, frac: 0, resolve() { if (S.rep === R) { S.rep = null; S.full = false; S.readPlan = null; } res(); } };
+        S.readPlan = null;                               // the replay tours every photo at the unhurried pace
+        R.total = SCENES.reduce((a, sc, k) => a + (k === REVEAL || has[sc.id]() ? replayLength(k, now) : 0), 0);
         S.auto = 0; S.autoAt = now; S.shown = new Set([0]); show(0, now, 1);
       });
     }
@@ -586,14 +611,21 @@
           const A = area(), stripH = Math.min(46, A.h * 0.16), main = { x: A.x, y: A.y, w: A.w, h: A.h - stripH - 12 };
           const arrived = S.photos.map((p, i) => p ? i : -1).filter(i => i >= 0);
           if (!arrived.length) return;
-          // a slow tour of the photos (or the one tapped): the glow sweeps down, then the loupe
-          const per = S.brisk ? 3000 : 6200, picked = S.pick >= 0 && now - S.pickAt < per;
-          const k = Math.floor(t / per);                 // chosen once per cycle, so a new arrival can't cut a look short
-          if (k !== S.readCycle || S.readTour == null || !S.photos[S.readTour]) { S.readCycle = k; S.readTour = arrived[k % arrived.length]; }
+          // a tour of every photo, in the order taken (or the one tapped): the first with the loupe,
+          // then each photo's focus map alone, the glow sweeping down and holding
+          const P = readPlan(now), per = READ_FIRST, picked = S.pick >= 0 && now - S.pickAt < per;
+          const k = t < P.first ? 0 : 1 + Math.floor((t - P.first) / P.glow);   // chosen once per look, so a new arrival can't cut one short
+          if (k !== S.readCycle || S.readTour == null || !S.photos[S.readTour]) {
+            // photo k of the stack; one that hasn't been read yet waits its turn (the latest one stays up)
+            const want = k % Math.max(P.n, arrived.length);
+            S.readCycle = k; S.readTour = S.photos[want] ? want : arrived[arrived.length - 1];
+          }
           let cur = S.readTour;
           if (picked) cur = S.pick;
-          S.readLt = picked ? (now - S.pickAt) : t % per;
-          if (cur !== S.readCur) { S.readPrev = S.readCur; S.readCur = cur; S.readSwap = now; busy(1900, now); }
+          const long = picked || (k === 0 && P.first >= READ_FIRST);       // this look has room for the loupe
+          S.readLong = long; S.readSweep = long ? 1300 : Math.min(1300, 0.45 * P.glow);
+          S.readLt = picked ? (now - S.pickAt) : t < P.first ? t : (t - P.first) % P.glow;
+          if (cur !== S.readCur) { S.readPrev = S.readCur; S.readCur = cur; S.readSwap = now; busy(Math.min(1900, (S.readSweep || 1300) + 450), now); }   // smooth for the cross-fade and the sweep; the hold needs no fast frames
           S.readMain = main;
           const slots = strip([...Array(Math.max(S.n, arrived.length)).keys()], A.y + A.h - stripH, stripH);
           S.readSlots = slots;
@@ -609,12 +641,12 @@
           g.save(); g.globalAlpha *= mix; g.drawImage(p.thumb, r.x, r.y, r.w, r.h); g.restore();
           // the focus glow sweeping down the photo on screen
           const local = S.readLt;
-          const sweep = reduced ? 1 : ease((local - 250) / 1300), yy = r.y + r.h * sweep;
+          const sweep = reduced ? 1 : ease((local - (S.readLong ? 250 : 120)) / (S.readSweep || 1300)), yy = r.y + r.h * sweep;
           g.save(); g.globalAlpha *= 0.55 * mix; g.fillStyle = C.bg; g.fillRect(r.x, r.y, r.w, r.h); g.restore();
           g.save(); g.globalAlpha *= mix; g.beginPath(); g.rect(r.x, r.y, r.w, r.h * sweep); g.clip(); g.drawImage(p.heat, r.x, r.y, r.w, r.h); g.restore();
           if (sweep < 1) { g.save(); g.beginPath(); g.rect(r.x, r.y, r.w, r.h); g.clip(); const gr = g.createLinearGradient(0, yy - 14, 0, yy + 2); gr.addColorStop(0, 'rgba(254,196,136,0)'); gr.addColorStop(1, 'rgba(254,196,136,.85)'); g.fillStyle = gr; g.fillRect(r.x, yy - 14, r.w, 16); g.restore(); }
           label(g, `photo ${cur + 1}`, r.x + 6, r.y + 16, { size: 11, bg: 'rgba(11,17,16,.7)' });
-          if (p.loupe && p.loupe.length && !S.brisk) this.loupe(p, r, local, now);
+          if (p.loupe && p.loupe.length && S.readLong) this.loupe(p, r, local, now); else S.loupeLive = false;
           this.curve(cur);
           // the one on show is ringed in the filmstrip; empty places are the photos still to come
           g.save(); g.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -622,7 +654,7 @@
             if (+i === cur || !S.photos[i]) { g.strokeStyle = +i === cur ? C.amber : C.grid; g.lineWidth = +i === cur ? 1.5 : 1; g.strokeRect(sl.x - 0.5, sl.y - 0.5, sl.w + 1, sl.h + 1); }
           }
           g.restore();
-          if (!S.loupeLive) { const arrived = S.photos.filter(Boolean).length; live(`photo ${cur + 1} · bright = in focus${arrived > 1 ? ' · tap a photo below to look' : ''}`); }
+          if (!S.loupeLive) { const arrived = S.photos.filter(Boolean).length; live(`photo ${cur + 1} of ${Math.max(S.n, arrived)} · bright = in focus${arrived > 1 ? ' · tap a photo below to look' : ''}`); }
         },
         /** the loupe: the photo at full resolution where it is sharpest, then single pixels with the
             Laplacian's 3 x 3 sum sliding across them, leaving its glow behind */

@@ -304,6 +304,7 @@ def repeat_score(gray):
 
 
 REPEAT = 0.4    # repeat score above this: a mesh-like pattern is in view
+RIPPLE_MESH, RIPPLE_FREE = (0.08, 0.20), (0.6, 1.0)   # how fast the local correction may change, px per px (engine.js)
 
 
 def ecc_refine(src_g, dst_g, H, mask, scale=0.5, pairs=None, repeating=False, rough=False):
@@ -493,7 +494,11 @@ def align(imgs, local='chain', ref=None, log=print, avoid=()):
                 # smoothness check on the flow that would be applied: real parallax and body
                 # shifts change gently; flow that ripples (locked onto different cells of a
                 # repeating mesh from place to place) bends straight threads into waves
-                smooth_ok = cv2.GaussianBlur(np.clip(1 - (flow_ripple(flow) - 0.08) / 0.12, 0, 1).astype(np.float32), (0, 0), 4)
+                # the tight limit only with a repeating pattern in view (mesh-locked flow ripples); without
+                # one, a steep but honest correction passes (a subject standing proud of the surface the
+                # line-up was fitted to: 0.3-0.5 px per px across it) and only a folding one is stopped
+                r0, r1 = RIPPLE_MESH if repeating else RIPPLE_FREE
+                smooth_ok = cv2.GaussianBlur(np.clip(1 - (flow_ripple(flow) - r0) / (r1 - r0), 0, 1).astype(np.float32), (0, 0), 4)
                 flow = flow * smooth_ok[..., None]
                 fb = fb * smooth_ok
                 cand = remap(warped[cur], flow)
