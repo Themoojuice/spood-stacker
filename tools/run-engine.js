@@ -27,8 +27,10 @@ async function main() {
   const out = await engine.stackFrames(cv, frames, Object.assign({ maxSide, onSelection: s => { selection = s; } }, extra));
   const secs = (Date.now() - t0) / 1000;
   await writeRGBA(outPrefix + '.png', out);
+  // the base photo the engine ended on (it can change after the first "reference photo" line:
+  // the plan or the rehearsal may pick another); older engines only say it in the log
   const refLine = (out.log || []).find(l => /reference photo \d+/.test(l)) || '';
-  const ref = +((refLine.match(/reference photo (\d+)/) || [])[1] || 0);
+  const ref = out.ref || +((refLine.match(/reference photo (\d+)/) || [])[1] || 0);
   fs.writeFileSync(outPrefix + '.json', JSON.stringify({
     photos: photos.map(p => require('path').basename(p)), secs, width: out.width, height: out.height,
     ref, selection, log: out.log || []
