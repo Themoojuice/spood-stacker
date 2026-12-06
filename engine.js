@@ -28,6 +28,9 @@
          (where each photo may contribute, half size), 'shine' (opts.tame: glare maps), 'lines'
          (where each photo's moved antennae/legs were left out: its weight multiplier, half size).
          noLines: skip the moving antennae and legs step (movedLines), for tests.
+         ref: 1-based number of the photo to use as the reference (the base the others are fitted
+         to), instead of the engine's own choice. The reference's own pixels are never refused,
+         so this is the photo whose sharp part is kept whole (say, the one with the eyes sharp).
    ref: 1-based number of the reference photo (the stack has its geometry and EXIF).  */
 (function (root) {
   'use strict';
@@ -218,11 +221,13 @@
       const v = centreFocus[i];
       if (v > best) { best = v; ref = i; }
     }
+    const refAsked = Number.isInteger(opts.ref) && opts.ref >= 1 && opts.ref <= n;
+    if (refAsked) ref = opts.ref - 1;
     const refPos = order.indexOf(ref);
     const repeating = repeatS.some(v => v > REPEAT);
     const big = Math.max(W, H);
     if (repeating) say('repeating texture in view (a mesh?): lined up from features only');
-    say(`focus order ${order.map(o => o + 1).join(' ')}, reference photo ${ref + 1}`);
+    say(`focus order ${order.map(o => o + 1).join(' ')}, reference photo ${ref + 1}${refAsked ? ' (as asked)' : ''}`);
     if (peek) peek('order', { order, ref, C: ordInfo.C || null, fiedler: ordInfo.fiedler || null, centreFocus: centreFocus.slice() });
     progress(at('order', 1), 'Working out focus order');
     await tick();
@@ -263,7 +268,7 @@
       const ch = planChoose(cv, P, pw, ph, centreFocus, moment.apart, !!opts.keepAll, srcPx, ref);
       P.length = 0;
       if (opts.onDebug) opts.onDebug('plan', { ref0: ref, ref: ch.ref, score: ch.score.slice(), A: ch.A.map(r => Array.from(r)), use: ch.use.slice(), left: ch.left.slice(), gains: ch.gains.slice(), kept: ch.kept });
-      if (ch.ref >= 0 && ch.ref !== ref) {
+      if (ch.ref >= 0 && ch.ref !== ref && !refAsked) {
         // every line-up re-based on the new reference (each was fine-tuned against the old one)
         const Hi = inv3(Hs[ch.ref]);
         for (let i = 0; i < n; i++) Hs[i] = i === ch.ref ? eye3() : mul3(Hi, Hs[i]);
@@ -348,7 +353,7 @@
     // by whoever does the work
     const refKey = runId + ':ref';
     progress(at('prep', 1), 'Correcting movement');
-    const fjobs = order.filter(c => c !== ref && keep[c]).map(cur => ({ cur, wg: wg[cur], wm: wmask[cur], img: warped[cur], wgRef: wg[ref], wmRef: wmask[ref], key: refKey, W, H, hw, hh, peek: !!peek }));
+    const fjobs = order.filter(c => c !== ref && keep[c]).map(cur => ({ cur, wg: wg[cur], wm: wmask[cur], img: warped[cur], wgRef: wg[ref], wmRef: wmask[ref], key: refKey, W, H, hw, hh, repeating, peek: !!peek }));
     const fres = await each('flow', fjobs, (k, r, j) => {
       progress(at('flow', k / fjobs.length), 'Correcting movement');
       if (peek && r) { peek('flow', { cur: fjobs[j].cur, W, H, grid: r.grid, share: r.share, nccG: r.nccG, nccF: r.nccF, accepted: r.accepted, trust: peekThumb(r.trust, hw, hh, 1, 200), disG: r.disG || null, disF: r.disF || null }); r.grid = r.disG = r.disF = null; }
@@ -1329,7 +1334,7 @@
   /** Farneback at reduced size on defocus-equalised images, then masked normalised-convolution
       smoothing (mirrors stacker.py). Returns the flow at that working size (fs, in its own
       pixels) and the two-way check (fb); flowField() gives it at full size, band by band. */
-  function denseFlow(cv, rc, movG, mask) {
+  function denseFlow(cv, rc, movG, mask, repeating = false) {
     const W = rc.W, H = rc.H, s = rc.s;
     const a = rc.a, b = flowPrep(cv, movG, s);
     const fs = new cv.Mat(), bs = new cv.Mat();
@@ -1344,11 +1349,17 @@
       FB[i] = Math.min(1, Math.max(0, 1 - (e - 1) / 2));
     }
     bw.delete();
-    // smoothness check: real parallax and body shifts change gently across the frame;
-    // flow that ripples (locked onto different cells of a repeating mesh from place to
-    // place) passes the two-way check but bends straight threads into waves
-    const rip = flowRipple(cv, fs);
-    for (let i = 0; i < FB.length; i++) FB[i] *= Math.min(1, Math.max(0, 1 - (rip[i] - 0.08) / 0.12));
+    // smoothness check: flow that ripples (locked onto different cells of a repeating mesh from
+    // place to place) passes the two-way check but bends straight threads into waves. That only
+    // happens with a repeating pattern in view, so the tight limit applies only then. Without
+    // one, a steep but honest correction must pass: a subject standing proud of the surface the
+    // line-up was fitted to is seen from a different angle in each photo, and its correction
+    // changes by 0.3-0.5 px per px across it (beetle on a ledge, 6 Dec 2026: the tight limit
+    // zeroed the whole body's correction, it stayed 13-20 px out, and the sharp half of the
+    // beetle was then refused as "moved"). There only a correction that folds (about 1 px per px)
+    // is stopped; the two-way check and the gate still decide the rest.
+    const rip = flowRipple(cv, fs), [r0, r1] = repeating ? RIPPLE_MESH : RIPPLE_FREE;
+    for (let i = 0; i < FB.length; i++) FB[i] *= Math.min(1, Math.max(0, 1 - (rip[i] - r0) / (r1 - r0)));
     cv.GaussianBlur(fb, fb, new cv.Size(0, 0), 2, 2);
     // confidence: agreement of the blurred images after warping, where the two-way check
     // passes; the flow is smoothed by it (normalised convolution), all at the working size
@@ -1373,6 +1384,9 @@
     return { fs, fb, s, W, H };
   }
 
+  // how fast the correction may change from pixel to pixel (flowRipple: from fully allowed to none):
+  // tight with a repeating pattern in view (mesh scenes ripple at 0.2+), loose otherwise
+  const RIPPLE_MESH = [0.08, 0.20], RIPPLE_FREE = [0.6, 1.0];
   /** How fast a flow field changes from pixel to pixel (px per px, lightly smoothed). */
   function flowRipple(cv, flow) {
     const ch = new cv.MatVector(); cv.split(flow, ch);
@@ -2976,7 +2990,7 @@
       const plain = ghostHalf(cv, rc.blurHalf, curH);
       // the flow stays at its working size (~1100 px); full-size values are made a band of
       // rows at a time, only where they are used
-      const fl = denseFlow(cv, rc, curF, both);
+      const fl = denseFlow(cv, rc, curF, both, !!a.repeating);
       const field = flowField(fl, gateFlow(cv, fl, rc, curF));
       // the corrected grey (to judge the correction by) and the share of the overlap it moves, in
       // one pass; only the parts it moves are resampled
