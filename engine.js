@@ -432,6 +432,7 @@
     const qs = Math.min(0.25, 1000 / Math.max(W, H));     // quarter size, at most 1000 px across
     const sres = new Array(n).fill(null);
     (await each('select', live.map(i => ({ wg: wg[i], wm: wmask[i], trust: trust[i], wgRef: wg[ref], key: refKey, W, H, hw, hh, qs, judge: i !== ref,
+      patch: i !== ref && !!moment.apart[i] && !opts.noPatch,
       shine: shine ? { aw: shine.aw, ah: shine.ah, E: shine.E[i], D: shine.D[i] } : null })),
       k => progress(at('select', 0.85 * k / live.length), 'Choosing photos'))).forEach((r, k) => { sres[live[k]] = r; });
     for (const i of live) { STORE.drop(trust[i].h); trust[i] = null; }
@@ -780,6 +781,32 @@
   const MOMENT_GAP = 2000;          // ms between consecutive photos that starts a new "moment"
   const WEAK_MATCH = 0.25;          // fewer than this share of the best photo's matches, and no fine-tune
   const SUBJECT_MOVED_TAME = 0.5;   // the same with opts.tame: glare and light are looked past; a big change of viewpoint (parallax) is left to the per-spot checks
+  /* A part that moved between photos is refused only where it looks different from the
+     reference, and a soft reference looks like almost anything: a spider that shifted between two
+     moments of a burst came out refused in scattered blobs over the subject, with the gaps between
+     them (60% of it) still used, and the stack showed pieces of both poses (Nov 2026, real burst of
+     a Gelotia female walking in her retreat). So for a photo taken at another moment than the
+     reference (more than MOMENT_GAP apart: a pause, in which a live subject can reposition), where
+     its refusals are dense the whole patch is refused: refused share of a neighbourhood of
+     PATCH_SIGMA of the long side (inside its coverage), from PATCH_DENSE[0] (left as it is) to
+     PATCH_DENSE[1] (refused entirely). Within one moment (a continuous lean-in) the per-spot test
+     stands as it is: there, dense refusals are mostly focus and parallax on fine texture, and
+     refusing the gaps too cost sharp detail on a still egg burst. */
+  const PATCH_SIGMA = 0.02;
+  const PATCH_DENSE = [0.2, 0.4];
+  function patchRefuse(cv, g, cover, tm, hw, hh) {
+    const N = hw * hh, U = g.data32F, C = cover.data32F, T = tm.data;
+    const r = new cv.Mat(hh, hw, cv.CV_32F), R = r.data32F, cin = new cv.Mat(hh, hw, cv.CV_32F), I = cin.data32F;
+    for (let q = 0; q < N; q++) { const inside = C[q] > 0.999 ? 1 : 0; I[q] = inside; R[q] = inside * (1 - U[q] * T[q] / 255); }
+    const sig = PATCH_SIGMA * Math.max(hw, hh), ks = new cv.Size(0, 0);
+    cv.GaussianBlur(r, r, ks, sig, sig, cv.BORDER_REFLECT); cv.GaussianBlur(cin, cin, ks, sig, sig, cv.BORDER_REFLECT);
+    for (let q = 0; q < N; q++) {
+      if (I[q] < 0.05) continue;
+      const d = R[q] / I[q];
+      if (d > PATCH_DENSE[0]) U[q] *= 1 - smooth01(d, PATCH_DENSE[0], PATCH_DENSE[1]);
+    }
+    r.delete(); cin.delete();
+  }
   const SUBJECT_MOVED = 0.65;       // subject agreement below this: moved (real bursts 0.96+, a photo shot from a step to the side 0.76, weevil 0.38)
   const REPEAT = 0.4;               // repeat score above this: a mesh-like pattern is in view (mesh 0.7-1.4, others <= 0.17)
 
@@ -2654,6 +2681,7 @@
   const EGG_CLARITY = 0.55;      // local contrast gain
   const EGG_RADIUS = 1 / 80;     // its reach, as a share of the frame's long side
   const EGG_GRID = 8;            // the smooth brightness map is kept at 1/8 size
+  const EGG_KNEE = 238;          // a photo's channel above this is near clipping: held to the neutral clip level (fully at 254)
   /** The finish's numbers, from an RGB copy (rows of 3 bytes) of the frame at 1/q size (W x H is
       the full frame): the lamp's colour, the white and black points, and the smooth
       log-brightness map the local contrast is measured against. */
@@ -2692,7 +2720,10 @@
     const gain = lamp.map(c => Math.pow(lm / Math.max(1, c), EGG_WB));
     // white and black points, after the lamp's colour is taken out
     const gl = 0.299 * gain[0] + 0.587 * gain[1] + 0.114 * gain[2];   // (brightness scales by about this)
-    const lo = Math.max(0, pct(lumH, 0.005, 4) * gl), hi = Math.min(255 * 1.2, Math.max(lo + 20, pct(lumH, 0.995, 4) * gl));
+    // the white point is never above the level where the first channel clips once the lamp's colour
+    // is out (255 x the smallest gain): a lamp-lit area that clipped in the photo is white, not tinted
+    const clip = 255 * Math.min(gain[0], gain[1], gain[2]);
+    const lo = Math.max(0, pct(lumH, 0.005, 4) * gl), hi = Math.min(clip, 255 * 1.2, Math.max(lo + 20, pct(lumH, 0.995, 4) * gl));
     // the smooth log-brightness map, at 1/8 size, of the levelled picture
     const k = 0.97 * 255 / (hi - lo), grid = new Float32Array(gw * gh), cnt = new Float32Array(gw * gh);
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
@@ -2702,7 +2733,7 @@
     }
     for (let c = 0; c < grid.length; c++) grid[c] = cnt[c] ? grid[c] / cnt[c] : 0;
     blurGrid(grid, gw, gh, Math.max(1, EGG_RADIUS * Math.max(W, H) / s));
-    return { gain, lo, hi, gw, gh, s, grid, W, H };
+    return { gain, lo, hi, clip, gw, gh, s, grid, W, H };
   }
   /** a Gaussian-like blur of a small float map in place: three box passes each way */
   function blurGrid(a, w, h, sigma) {
@@ -2729,11 +2760,22 @@
   function eggFinish(d, w, h, ch, prep, x0 = 0, y0 = 0) {
     const { gain, lo, hi, gw, gh, s, grid } = prep, k = 0.97 / (hi - lo);
     const gr = gain[0] * k, gg = gain[1] * k, gb = gain[2] * k, lk = lo * k;
+    // clipped highlights: a channel that hit 255 in the photo can't be corrected for the lamp's
+    // colour (its true value is unknown), so near clipping every channel is held at the level where
+    // the first one clips after the correction: clipped lamp light comes out white, not pink
+    const cl = (prep.clip || 255 * Math.min(gain[0], gain[1], gain[2])) * k - lk;
     for (let y = 0; y < h; y++) {
       const fy = Math.min(gh - 1, Math.max(0, (y + y0 + 0.5) / s - 0.5)), j0 = fy | 0, j1 = Math.min(gh - 1, j0 + 1), wy = fy - j0;
       for (let x = 0; x < w; x++) {
         const o = (y * w + x) * ch;
         let r = d[o] * gr - lk, g = d[o + 1] * gg - lk, b = d[o + 2] * gb - lk;       // 0..~1
+        const mx = Math.max(d[o], d[o + 1], d[o + 2]);
+        if (mx > EGG_KNEE) {
+          const c = Math.min(1, (mx - EGG_KNEE) / (254 - EGG_KNEE));
+          if (r > cl) r -= (r - cl) * c;
+          if (g > cl) g -= (g - cl) * c;
+          if (b > cl) b -= (b - cl) * c;
+        }
         const l = 0.299 * r + 0.587 * g + 0.114 * b;
         if (l > 0.001) {
           const fx = Math.min(gw - 1, Math.max(0, (x + x0 + 0.5) / s - 0.5)), i0 = fx | 0, i1 = Math.min(gw - 1, i0 + 1), wx = fx - i0;
@@ -3242,6 +3284,7 @@
       const curH2 = a.shine && a.judge ? curH.clone() : null;
       curH.delete(); if (ex) ex.delete();
       const tm = unpark(cv, a.trust), U = g.data32F, C = cover.data32F, T = tm.data;
+      if (a.patch) patchRefuse(cv, g, cover, tm, hw, hh);
       for (let q = 0; q < U.length; q++) U[q] *= C[q] * T[q] / 255;
       if (pen) { const P = pen.data32F; for (let q = 0; q < U.length; q++) U[q] *= 1 - GLARE_YIELD * P[q]; pen.delete(); }
       // ...and, since relighting can make a misplaced pale part look like the background it
