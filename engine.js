@@ -807,7 +807,7 @@
     }
     r.delete(); cin.delete();
   }
-  const SUBJECT_MOVED = 0.65;       // subject agreement below this: moved (real bursts 0.96+, a photo shot from a step to the side 0.76, weevil 0.38)
+  const SUBJECT_MOVED = 0.65;       // subject agreement below this: moved (set with the earlier either-photo weighting: real bursts 0.96+, a photo shot from a step to the side 0.76, weevil 0.38; with the reference's weighting, Dec 2026: a still backlit egg burst 0.70-0.87, a spider shifting between moments 0.92, its moved parts refused spot by spot)
   const REPEAT = 0.4;               // repeat score above this: a mesh-like pattern is in view (mesh 0.7-1.4, others <= 0.17)
 
   /** Groups photos into moments by capture time. apart[i] is the signed gap (ms)
@@ -848,9 +848,16 @@
     cv.addWeighted(f, 1 + amount, b, -amount, 0, out); b.delete();
     return out;
   }
-  /** How well a photo agrees with the reference where either of them is sharp
-      (the subject), 0..1. The frame-wide mean is dominated by background, so a
-      small subject that walked off barely moves it; this weights by sharpness. */
+  /** How well a photo agrees with the reference where the reference is sharp (the subject),
+      0..1. The frame-wide mean is dominated by background, so a small subject that walked off
+      barely moves it; this weights by the reference's sharpness. Not by the photo's own as well
+      (as it did until Dec 2026): where only the photo is sharp it is adding detail the reference
+      lacks, which is what it is in the stack for, and there the blurred comparison cannot tell
+      focus from movement. On a still egg burst (backlit, scratched container) the photo focused
+      on the silk mat under the eggs scored 0.62 and was left out as moved, though the eggs agreed
+      everywhere: the mat lights up differently in and out of focus. Weighted by the reference
+      it scores 0.80. A subject that moved still disagrees where the reference shows it sharp;
+      the per-spot checks still judge every spot, the photo-only sharp parts included. */
   function subjectAgreement(cv, refG, curG, ghostHalf, coverHalf, lookPastHalf, rc = null) {
     const sz = new cv.Size(ghostHalf.cols, ghostHalf.rows);
     const half = g => {
@@ -858,13 +865,13 @@
       const s = new cv.Mat(); cv.resize(g, s, sz, 0, 0, cv.INTER_AREA); const f = focusMeasure(cv, s, 3); s.delete(); return f;
     };
     // the reference's side is the same for every photo: made once per run (rc: the reference cache)
-    const fr = rc ? (rc.focusHalf || (rc.focusHalf = half(refG))) : half(refG), fc = half(curG), R = fr.data32F, C = fc.data32F, G = ghostHalf.data32F;
+    const fr = rc ? (rc.focusHalf || (rc.focusHalf = half(refG))) : half(refG), R = fr.data32F, G = ghostHalf.data32F;
     const V = coverHalf ? coverHalf.data32F : null;           // only where the photo has pixels of its own
     const N = R.length, mx = new Float32Array(N);
-    for (let k = 0; k < N; k++) mx[k] = V && V[k] < 0.5 ? 0 : Math.max(R[k], C[k]);
+    for (let k = 0; k < N; k++) mx[k] = V && V[k] < 0.5 ? 0 : R[k];
     // glare (opts.tame) counts for nothing here: it is the light's reflection, not the subject
     if (lookPastHalf) { const X = lookPastHalf.data32F; for (let k = 0; k < N; k++) mx[k] *= 1 - X[k]; }
-    if (!rc) fr.delete(); fc.delete();
+    if (!rc) fr.delete();
     const sorted = Float32Array.from(mx.filter((v, k) => k % 5 === 0 && v > 0)).sort();
     const top = sorted[Math.floor(sorted.length * 0.99)] || 1e-9;
     let sw = 0, sg = 0;
