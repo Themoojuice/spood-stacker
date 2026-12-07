@@ -432,6 +432,7 @@
     const qs = Math.min(0.25, 1000 / Math.max(W, H));     // quarter size, at most 1000 px across
     const sres = new Array(n).fill(null);
     (await each('select', live.map(i => ({ wg: wg[i], wm: wmask[i], trust: trust[i], wgRef: wg[ref], key: refKey, W, H, hw, hh, qs, judge: i !== ref,
+      patch: i !== ref && !!moment.apart[i] && !opts.noPatch,
       shine: shine ? { aw: shine.aw, ah: shine.ah, E: shine.E[i], D: shine.D[i] } : null })),
       k => progress(at('select', 0.85 * k / live.length), 'Choosing photos'))).forEach((r, k) => { sres[live[k]] = r; });
     for (const i of live) { STORE.drop(trust[i].h); trust[i] = null; }
@@ -780,6 +781,32 @@
   const MOMENT_GAP = 2000;          // ms between consecutive photos that starts a new "moment"
   const WEAK_MATCH = 0.25;          // fewer than this share of the best photo's matches, and no fine-tune
   const SUBJECT_MOVED_TAME = 0.5;   // the same with opts.tame: glare and light are looked past; a big change of viewpoint (parallax) is left to the per-spot checks
+  /* A part that moved between photos is refused only where it looks different from the
+     reference, and a soft reference looks like almost anything: a spider that shifted between two
+     moments of a burst came out refused in scattered blobs over the subject, with the gaps between
+     them (60% of it) still used, and the stack showed pieces of both poses (Nov 2026, real burst of
+     a Gelotia female walking in her retreat). So for a photo taken at another moment than the
+     reference (more than MOMENT_GAP apart: a pause, in which a live subject can reposition), where
+     its refusals are dense the whole patch is refused: refused share of a neighbourhood of
+     PATCH_SIGMA of the long side (inside its coverage), from PATCH_DENSE[0] (left as it is) to
+     PATCH_DENSE[1] (refused entirely). Within one moment (a continuous lean-in) the per-spot test
+     stands as it is: there, dense refusals are mostly focus and parallax on fine texture, and
+     refusing the gaps too cost sharp detail on a still egg burst. */
+  const PATCH_SIGMA = 0.02;
+  const PATCH_DENSE = [0.2, 0.4];
+  function patchRefuse(cv, g, cover, tm, hw, hh) {
+    const N = hw * hh, U = g.data32F, C = cover.data32F, T = tm.data;
+    const r = new cv.Mat(hh, hw, cv.CV_32F), R = r.data32F, cin = new cv.Mat(hh, hw, cv.CV_32F), I = cin.data32F;
+    for (let q = 0; q < N; q++) { const inside = C[q] > 0.999 ? 1 : 0; I[q] = inside; R[q] = inside * (1 - U[q] * T[q] / 255); }
+    const sig = PATCH_SIGMA * Math.max(hw, hh), ks = new cv.Size(0, 0);
+    cv.GaussianBlur(r, r, ks, sig, sig, cv.BORDER_REFLECT); cv.GaussianBlur(cin, cin, ks, sig, sig, cv.BORDER_REFLECT);
+    for (let q = 0; q < N; q++) {
+      if (I[q] < 0.05) continue;
+      const d = R[q] / I[q];
+      if (d > PATCH_DENSE[0]) U[q] *= 1 - smooth01(d, PATCH_DENSE[0], PATCH_DENSE[1]);
+    }
+    r.delete(); cin.delete();
+  }
   const SUBJECT_MOVED = 0.65;       // subject agreement below this: moved (real bursts 0.96+, a photo shot from a step to the side 0.76, weevil 0.38)
   const REPEAT = 0.4;               // repeat score above this: a mesh-like pattern is in view (mesh 0.7-1.4, others <= 0.17)
 
@@ -3257,6 +3284,7 @@
       const curH2 = a.shine && a.judge ? curH.clone() : null;
       curH.delete(); if (ex) ex.delete();
       const tm = unpark(cv, a.trust), U = g.data32F, C = cover.data32F, T = tm.data;
+      if (a.patch) patchRefuse(cv, g, cover, tm, hw, hh);
       for (let q = 0; q < U.length; q++) U[q] *= C[q] * T[q] / 255;
       if (pen) { const P = pen.data32F; for (let q = 0; q < U.length; q++) U[q] *= 1 - GLARE_YIELD * P[q]; pen.delete(); }
       // ...and, since relighting can make a misplaced pale part look like the background it
