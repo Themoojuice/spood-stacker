@@ -541,7 +541,7 @@ def ghost_weights(aligned, ref, sigma=6.0, tol=0.06):
 
 # ---------- 5b. photo selection ----------
 MOMENT_GAP = 2.0           # s between consecutive photos that starts a new "moment"
-SUBJECT_MOVED = 0.65       # subject agreement below this: moved (real bursts 0.96+, a photo shot from a step to the side 0.76, weevil 0.38)
+SUBJECT_MOVED = 0.65       # subject agreement below this: moved (as engine.js; see SUBJECT_MOVED there)
 
 
 def taken_time(path):
@@ -611,14 +611,16 @@ def gap_text(s):
 
 
 def subject_agreement(ref_img, cur_img, ghost, cover=None):
-    """How well a photo agrees with the reference where either is sharp (0..1),
-    only where the photo has pixels of its own. The frame-wide mean is dominated
-    by background, so a small subject that walked off barely moves it; this
-    weights by sharpness."""
+    """How well a photo agrees with the reference where the reference is sharp
+    (0..1), only where the photo has pixels of its own. The frame-wide mean is
+    dominated by background, so a small subject that walked off barely moves it;
+    this weights by the reference's sharpness. Not by the photo's own as well:
+    where only the photo is sharp it adds detail the reference lacks, and there
+    the blurred comparison can't tell focus from movement (as engine.js)."""
     h, w = ghost.shape
     sz = ((w + 1) // 2, (h + 1) // 2)
     half = lambda im: focus_measure(cv2.resize(to_gray(im), sz, interpolation=cv2.INTER_AREA), 3)
-    mx = np.maximum(half(ref_img), half(cur_img))
+    mx = half(ref_img)
     if cover is not None:
         mx[cv2.resize(cover, sz, interpolation=cv2.INTER_AREA) < 0.5] = 0
     g = cv2.resize(ghost, sz, interpolation=cv2.INTER_AREA)
