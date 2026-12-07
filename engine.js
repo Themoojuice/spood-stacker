@@ -2654,6 +2654,7 @@
   const EGG_CLARITY = 0.55;      // local contrast gain
   const EGG_RADIUS = 1 / 80;     // its reach, as a share of the frame's long side
   const EGG_GRID = 8;            // the smooth brightness map is kept at 1/8 size
+  const EGG_KNEE = 238;          // a photo's channel above this is near clipping: held to the neutral clip level (fully at 254)
   /** The finish's numbers, from an RGB copy (rows of 3 bytes) of the frame at 1/q size (W x H is
       the full frame): the lamp's colour, the white and black points, and the smooth
       log-brightness map the local contrast is measured against. */
@@ -2692,7 +2693,10 @@
     const gain = lamp.map(c => Math.pow(lm / Math.max(1, c), EGG_WB));
     // white and black points, after the lamp's colour is taken out
     const gl = 0.299 * gain[0] + 0.587 * gain[1] + 0.114 * gain[2];   // (brightness scales by about this)
-    const lo = Math.max(0, pct(lumH, 0.005, 4) * gl), hi = Math.min(255 * 1.2, Math.max(lo + 20, pct(lumH, 0.995, 4) * gl));
+    // the white point is never above the level where the first channel clips once the lamp's colour
+    // is out (255 x the smallest gain): a lamp-lit area that clipped in the photo is white, not tinted
+    const clip = 255 * Math.min(gain[0], gain[1], gain[2]);
+    const lo = Math.max(0, pct(lumH, 0.005, 4) * gl), hi = Math.min(clip, 255 * 1.2, Math.max(lo + 20, pct(lumH, 0.995, 4) * gl));
     // the smooth log-brightness map, at 1/8 size, of the levelled picture
     const k = 0.97 * 255 / (hi - lo), grid = new Float32Array(gw * gh), cnt = new Float32Array(gw * gh);
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
@@ -2702,7 +2706,7 @@
     }
     for (let c = 0; c < grid.length; c++) grid[c] = cnt[c] ? grid[c] / cnt[c] : 0;
     blurGrid(grid, gw, gh, Math.max(1, EGG_RADIUS * Math.max(W, H) / s));
-    return { gain, lo, hi, gw, gh, s, grid, W, H };
+    return { gain, lo, hi, clip, gw, gh, s, grid, W, H };
   }
   /** a Gaussian-like blur of a small float map in place: three box passes each way */
   function blurGrid(a, w, h, sigma) {
@@ -2729,11 +2733,22 @@
   function eggFinish(d, w, h, ch, prep, x0 = 0, y0 = 0) {
     const { gain, lo, hi, gw, gh, s, grid } = prep, k = 0.97 / (hi - lo);
     const gr = gain[0] * k, gg = gain[1] * k, gb = gain[2] * k, lk = lo * k;
+    // clipped highlights: a channel that hit 255 in the photo can't be corrected for the lamp's
+    // colour (its true value is unknown), so near clipping every channel is held at the level where
+    // the first one clips after the correction: clipped lamp light comes out white, not pink
+    const cl = (prep.clip || 255 * Math.min(gain[0], gain[1], gain[2])) * k - lk;
     for (let y = 0; y < h; y++) {
       const fy = Math.min(gh - 1, Math.max(0, (y + y0 + 0.5) / s - 0.5)), j0 = fy | 0, j1 = Math.min(gh - 1, j0 + 1), wy = fy - j0;
       for (let x = 0; x < w; x++) {
         const o = (y * w + x) * ch;
         let r = d[o] * gr - lk, g = d[o + 1] * gg - lk, b = d[o + 2] * gb - lk;       // 0..~1
+        const mx = Math.max(d[o], d[o + 1], d[o + 2]);
+        if (mx > EGG_KNEE) {
+          const c = Math.min(1, (mx - EGG_KNEE) / (254 - EGG_KNEE));
+          if (r > cl) r -= (r - cl) * c;
+          if (g > cl) g -= (g - cl) * c;
+          if (b > cl) b -= (b - cl) * c;
+        }
         const l = 0.299 * r + 0.587 * g + 0.114 * b;
         if (l > 0.001) {
           const fx = Math.min(gw - 1, Math.max(0, (x + x0 + 0.5) / s - 0.5)), i0 = fx | 0, i1 = Math.min(gw - 1, i0 + 1), wx = fx - i0;
