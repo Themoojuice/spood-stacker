@@ -29,6 +29,9 @@
          (where each photo's moved antennae/legs were left out: its weight multiplier, half size).
          noLines: skip the moving antennae and legs step (movedLines), for tests.
          noRehearse: skip the rehearsal that chooses a pair's base photo (the first guess stays), for tests.
+         pieces: EXPERIMENT, off unless asked for. Hand disputed pieces of the base photo to the photo
+         that is sharp there (see patchOwners). Rescues a part that stands out of place against the
+         base; on a subject whose legs moved between photos it adds doubles, so it is not on.
          ref: 1-based number of the photo to use as the reference (the base the others are fitted
          to), instead of the engine's own choice. The reference's own pixels are never refused,
          so this is the photo whose sharp part is kept whole (say, the one with the eyes sharp).
@@ -431,7 +434,7 @@
     // what it may contribute), worked out side by side when there are helpers
     const qs = Math.min(0.25, 1000 / Math.max(W, H));     // quarter size, at most 1000 px across
     const sres = new Array(n).fill(null);
-    (await each('select', live.map(i => ({ wg: wg[i], wm: wmask[i], trust: trust[i], wgRef: wg[ref], key: refKey, W, H, hw, hh, qs, judge: i !== ref,
+    (await each('select', live.map(i => ({ wg: wg[i], wm: wmask[i], trust: trust[i], wgRef: wg[ref], key: refKey, W, H, hw, hh, qs, judge: i !== ref, pieces: !!opts.pieces,
       shine: shine ? { aw: shine.aw, ah: shine.ah, E: shine.E[i], D: shine.D[i] } : null })),
       k => progress(at('select', 0.85 * k / live.length), 'Choosing photos'))).forEach((r, k) => { sres[live[k]] = r; });
     for (const i of live) { STORE.drop(trust[i].h); trust[i] = null; }
@@ -472,9 +475,54 @@
       if (opts.onDebug) opts.onDebug('usable', { i, hw, hh, usable: Uint8Array.from(r.usable) });
       if (peek) ghosts.push({ i, sm: r.sm == null ? null : r.sm, m: r.m == null ? null : r.m, usable: peekThumb(r.usable, hw, hh, 1, 160) });
       usable[i] = parkData(r.usable, hh, hw, cv.CV_8U, 1);  // 8-bit (0..1 in 1/255 steps), parked
-      r.usable = r.maskT = null;
+      r.usable = null;
     }
     refCacheFree();
+    // (c') EXPERIMENT (opts.pieces): the base photo, cut into pieces (see patchOwners)
+    const pieces = [];                                  // { k: photo, M: its pieces, 0..1 at half size }
+    if (opts.pieces && !repeating) {
+      const kept = [...Array(n).keys()].filter(i => keep[i] && sres[i]);
+      if (kept.length > 1 && kept.includes(ref)) {
+        for (const i of kept) sres[i].U = pdata(usable[i]);
+        const po = patchOwners(cv, sres, ref, kept, sres[ref].tw, sres[ref].th, hw, hh);
+        if (opts.onDebug) opts.onDebug('patches', po.debug);
+        if (po.owners.length) {
+          const tw = sres[ref].tw, th = sres[ref].th;
+          const up = A => { const m = cv.matFromArray(th, tw, cv.CV_32F, A), o = new cv.Mat(); cv.resize(m, o, new cv.Size(hw, hh), 0, 0, cv.INTER_LINEAR); m.delete(); return o; };
+          const ur = unpark(cv, usable[ref]), UR = ur.data;
+          const halfGrey = i => { const g = Fp(cv, wg[i]), h = halfOf(cv, g, hw, hh); g.delete(); return h; };
+          const cover = i => { const m = unpark(cv, wmask[i]), c = coverMap(cv, m, hw, hh); m.delete(); return c; };
+          for (const o of po.owners) {
+            const k = o.k, Mh = up(o.M), M = Mh.data32F, uk = unpark(cv, usable[k]), UK = uk.data, cov = cover(k), C = cov.data32F;
+            // the other photos, judged in the piece against its owner instead of the base
+            const rest = kept.filter(j => j !== ref && j !== k);
+            if (rest.length) {
+              const kb = halfGrey(k); cv.GaussianBlur(kb, kb, new cv.Size(0, 0), 3, 3);
+              for (const j of rest) {
+                const jh = halfGrey(j), g = ghostHalf(cv, kb, jh), G = g.data32F, cj = cover(j), CJ = cj.data32F, uj = unpark(cv, usable[j]), UJ = uj.data; jh.delete();
+                for (let q = 0; q < M.length; q++) { const m = M[q]; if (m > 0) UJ[q] = Math.round(UJ[q] * (1 - m) + 255 * m * G[q] * CJ[q]); }
+                parkRows(usable[j], 0, uj); uj.delete(); g.delete(); cj.delete();
+              }
+              kb.delete();
+            }
+            // the base is refused in the piece where the owner was refused, and the owner no longer is
+            for (let q = 0; q < M.length; q++) {
+              const m = M[q]; if (m <= 0) continue;
+              UR[q] = Math.floor(UR[q] * (1 - m * (1 - UK[q] / 255)));
+              const v = Math.round(255 * m * C[q]); if (v > UK[q]) UK[q] = v;
+            }
+            pieces.push({ k, M: Float32Array.from(M) });
+            parkRows(usable[k], 0, uk); uk.delete(); cov.delete(); Mh.delete();
+            // the measurements the next choice ("adds nothing sharp") goes by
+            const wk = sres[k].wf, wr = sres[ref].wf, fk = sres[k].focusT, mk = o.mask;
+            for (let q = 0; q < wk.length; q++) { const m = o.M[q]; if (m <= 0) continue; if (mk[q]) wk[q] = Math.max(wk[q], fk[q] * m); wr[q] *= 1 - m; }
+            say(`photo ${k + 1} takes over ${o.count} piece${o.count > 1 ? 's' : ''} of the base (${(o.area * 100).toFixed(1)}% of the frame): it is sharp there, and the base has the same thing soft and out of place`);
+          }
+          parkRows(usable[ref], 0, ur); ur.delete();
+          if (opts.onDebug) for (const i of kept) opts.onDebug('usable', { i, hw, hh, after: true, usable: Uint8Array.from(pdata(usable[i])) });
+        }
+      }
+    }
     if (peek) peek('ghosts', { ref, list: ghosts, need: opts.tame ? SUBJECT_MOVED_TAME : SUBJECT_MOVED, left: [...Array(n).keys()].filter(i => !keep[i]).map(i => ({ i, why: why[i] })) });
     let idx = [...Array(n).keys()].filter(i => keep[i]);
     // (d) photos that add no sharp detail the others don't already have
@@ -522,6 +570,9 @@
       if (ml) {
         ml.gates.forEach((g, k) => {
           if (!g) return;
+          // in a piece of its own a photo is the base: its lines are the ones that belong there
+          const pc = pieces.find(p => p.k === idx[k]);
+          if (pc) for (let q = 0; q < g.length; q++) if (pc.M[q] > 0) g[q] = 1 - (1 - g[q]) * (1 - pc.M[q]);
           const m = unpark(cv, weights[k]), D = m.data;
           for (let q = 0; q < D.length; q++) D[q] = Math.floor(D[q] * g[q]);
           parkRows(weights[k], 0, m); m.delete();
@@ -658,6 +709,130 @@
   }
 
   /** How much of a spot's best sharpness `q` (0..1, a ratio of focus measures) counts as kept. */
+  /* ---------- pieces: the base photo, cut into pieces (EXPERIMENT: opts.pieces, off by default) ----------
+     The base photo does two jobs: it says where everything goes (its view is the frame), and
+     its pixels win every disagreement. The second job need not belong to one photo. Where
+     another photo's sharp part is refused because it sits a little out of place against the
+     base, and the base has the same thing there but soft, the disputed piece is handed to the
+     sharper photo: there it becomes the photo nothing is refused from, the base is refused
+     where the two disagree, and the other photos are judged against the piece's owner. Inside
+     a piece everything comes from one photo, so nothing doubles; a piece ends where the two
+     agree again, so the join does not show. The part sits where its own photo's line-up put
+     it: out of place by whatever the line-up could not correct.
+     A piece is the disputed area (the photo is refused there) within PATCH_NEAR of sharp
+     detail that only that photo has. It is handed over if that detail is worth having
+     (PATCH_MIN), the photo is the sharper of the two there (PATCH_LEAD), none of it is near
+     an edge (PATCH_EDGE: a clip-on lens's dark rim sits elsewhere in every photo), and the base
+     shows the same thing there within reach (PATCH_REACH, PATCH_SAME).
+     WHY IT IS OFF: that last check has to tell a part seen from a slightly different angle
+     (hand it over) from a part that moved (don't: the base's rule is what keeps a walking
+     spider to one moment). None of the checks tried does. On the beetle pair with the wrong
+     base forced, the head, eye, antenna and legs come back; on two real sets of a walking
+     spider, a moved leg is handed over and shows twice. See PIECES-OF-THE-BASE-FINDINGS.md.
+     Worked out on the select task's thumbnails (quarter size, at most 1000 px). */
+  const PATCH_LEAD = [0.5, 0.65];   // the photo's share of the sharp detail it and the base have around a spot: from not its piece to fully its piece
+  const PATCH_NEAR = 0.015;         // a piece reaches this far from the photo's refused detail (share of the long side): the base's own copy of the thing is within it
+  const PATCH_MIN = 0.001;          // a piece holds refused detail worth at least this share of the frame's sharp detail
+  const PATCH_EDGE = 0.05;          // ...none of it within this share of the long side of either photo's own edge or the frame's
+  const PATCH_REACH = 0.03;         // the base shows the same thing there, give or take this share of the long side (the local correction's own reach is 4%)...
+  const PATCH_SAME = 0.6;           // ...after one shift, at least this share of each photo's shapes there is found in the other
+                                    // (the beetle's head 0.63; moved legs 0.74-1.0: this check does NOT tell them apart)
+  /** S[i]: the select task's thumbnails for photo i (focusT, wf, maskT, greyT, tw x th), plus U: what
+      it may contribute (0..255, uw x uh). Returns { owners: [{ k, M (tw x th, 0..1), count, area, mass }]
+      (most refused detail first; no spot has two owners), debug }. */
+  function patchOwners(cv, S, ref, idx, tw, th, uw, uh) {
+    const N = tw * th, long = Math.max(tw, th);
+    const er = Math.ceil(0.015 * long) + 1;              // a photo's own edge band is eased out of its weight: not a dispute
+    const shrink = (i, r, edge = 255) => { const m = cv.matFromArray(th, tw, cv.CV_8U, S[i].maskT), k = cv.Mat.ones(2 * r + 1, 2 * r + 1, cv.CV_8U); cv.erode(m, m, k, new cv.Point(-1, -1), 1, cv.BORDER_CONSTANT, new cv.Scalar(edge)); k.delete(); const o = Uint8Array.from(m.data); m.delete(); return o; };
+    const inside = i => shrink(i, er);
+    // ...and near its edge (or the frame's) a photo shows its lens: the dark rim of a clip-on, which no other photo has in that place
+    const deepR = Math.ceil(PATCH_EDGE * long), deepRef = shrink(ref, deepR, 0);
+    const cur = new Float32Array(N), best = new Float32Array(N), masks = {};
+    for (const i of idx) {
+      const wf = S[i].wf, f = S[i].focusT, m = masks[i] = inside(i);
+      for (let q = 0; q < N; q++) { if (wf[q] > cur[q]) cur[q] = wf[q]; if (m[q] && f[q] > best[q]) best[q] = f[q]; }
+    }
+    const T = pct(best, 0.9, 3) || 1e-9; let total = 0;
+    for (let q = 0; q < N; q++) if (best[q] >= 0.02 * T) total += Math.min(T, best[q]);
+    total = total || 1;
+    const own = i => { const f = S[i].focusT, m = masks[i], o = new Float32Array(N); for (let q = 0; q < N; q++) if (m[q] && f[q] >= 0.02 * T) o[q] = Math.min(T, f[q]); return o; };
+    const sd = Math.max(1.5, 0.01 * long), Fb = {}, debug = { tw, th, ref, cand: [] }, owners = [];
+    for (const i of idx) Fb[i] = blurArr(cv, own(i), tw, th, sd);
+    const FRb = Fb[ref];
+    // greys blurred as the agreement test blurs them (3 px at half size), and how much shape each has at that look
+    const GS = Math.max(1, 1.5 * long / 750), GH = 0.06, shape = g => { const w = blurArr(cv, g, tw, th, 4 * GS), o = new Float32Array(N); for (let q = 0; q < N; q++) o[q] = Math.abs(g[q] - w[q]); return o; };
+    const gR = blurArr(cv, S[ref].greyT, tw, th, GS), cR = shape(gR), reach = Math.ceil(PATCH_REACH * long);
+    for (const k of idx) {
+      if (k === ref) continue;
+      // its refused sharp detail...
+      const FK = own(k), lost = new Float32Array(N), seed = new Uint8Array(N), deepK = shrink(k, deepR, 0); let any = 0;
+      for (let q = 0; q < N; q++) { if (!deepK[q] || !deepRef[q]) continue; const v = FK[q] - Math.min(T, cur[q]); if (v > 0) { lost[q] = v; any += v; if (v >= 0.1 * T) seed[q] = 1; } }
+      if (any / total < PATCH_MIN) continue;
+      // ...where it is refused near that detail (the dispute), and is the sharper of the two
+      const um = cv.matFromArray(uh, uw, cv.CV_8U, S[k].U), uq = new cv.Mat(); cv.resize(um, uq, new cv.Size(tw, th), 0, 0, cv.INTER_AREA); um.delete();
+      const near = dilateMask(cv, seed, tw, th, Math.max(1, Math.round(PATCH_NEAR * long))), FKb = Fb[k];
+      const bin = new Uint8Array(N), lead = new Float32Array(N), UQ = uq.data, m = masks[k], mid = (PATCH_LEAD[0] + PATCH_LEAD[1]) / 2;
+      for (let q = 0; q < N; q++) {
+        lead[q] = FKb[q] / (FKb[q] + FRb[q] + 0.02 * T);
+        if (m[q] && near[q] && UQ[q] < 128) bin[q] = 1;
+      }
+      uq.delete();
+      const dis = dilateMask(cv, bin, tw, th, 1);
+      const bm = cv.matFromArray(th, tw, cv.CV_8U, dis), lab = new cv.Mat(), st = new cv.Mat(), ce = new cv.Mat();
+      const nl = cv.connectedComponentsWithStats(bm, lab, st, ce, 8, cv.CV_32S); bm.delete(); ce.delete(); st.delete();
+      const L = lab.data32S, gK = blurArr(cv, S[k].greyT, tw, th, GS), cK = shape(gK);
+      const acc = Array.from({ length: nl }, () => ({ n: 0, mass: 0, fk: 0, fr: 0, px: [] }));
+      for (let q = 0; q < N; q++) { const l = L[q]; if (!l) continue; const A = acc[l]; A.n++; A.mass += lost[q]; A.fk += FKb[q]; A.fr += FRb[q]; A.px.push(q); }
+      // a piece goes to this photo if it holds refused detail worth having and the base shows the
+      // same thing there, give or take the reach of a line-up error
+      const ok = new Uint8Array(nl), list = []; let mass = 0;
+      for (let l = 1; l < nl; l++) {
+        const A = acc[l], ms = A.mass / total;
+        if (ms < PATCH_MIN / 4) continue;
+        let same = -1, at = [0, 0], off = 1;
+        const share = A.fk / (A.fk + A.fr + 1e-12);
+        if (ms >= PATCH_MIN && share >= mid) {
+          // the same thing, out of place: one shift within reach after which each photo's shapes
+          // there are found in the other (compared blurred alike, as the agreement test does)
+          const step = Math.max(1, Math.floor(A.px.length / 3000)), P = A.px.filter((_, i) => i % step === 0);
+          const score = (dx, dy) => {
+            let wk = 0, wr = 0, ak = 0, ar = 0, n = 0;
+            for (const q of P) {
+              const x = q % tw + dx, y = (q / tw | 0) + dy; if (x < 0 || y < 0 || x >= tw || y >= th) continue;
+              const r = y * tw + x, d = Math.abs(gK[q] - gR[r]), a = d <= GH ? 1 : d >= 2 * GH ? 0 : 1 - (d - GH) / GH;
+              wk += cK[q]; ak += cK[q] * a; wr += cR[r]; ar += cR[r] * a; n++;
+            }
+            return n < P.length / 2 ? [-1, 0, 0] : [Math.min(ak / (wk + 1e-9), ar / (wr + 1e-9)), ak / (wk + 1e-9), ar / (wr + 1e-9)];
+          };
+          let both = [0, 0];
+          for (let dy = -reach; dy <= reach; dy += 2) for (let dx = -reach; dx <= reach; dx += 2) { const v = score(dx, dy); if (v[0] > same) { same = v[0]; at = [dx, dy]; both = [v[1], v[2]]; } }
+          for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, 1], [-1, 1], [1, -1]]) { const v = score(at[0] + dx, at[1] + dy); if (v[0] > same) { same = v[0]; both = [v[1], v[2]]; } }
+          off = both[1]; A.zero = score(0, 0)[0];
+          ok[l] = same >= PATCH_SAME ? 1 : 0;
+          if (ok[l]) mass += ms;
+        }
+        list.push({ area: A.n / N, mass: ms, share, same, at, off, zero: A.zero == null ? -1 : A.zero, given: !!ok[l] });
+      }
+      const given = new Uint8Array(N); let cnt = 0, area = 0;
+      for (let l = 1; l < nl; l++) if (ok[l]) cnt++;
+      for (let q = 0; q < N; q++) if (ok[L[q]]) { given[q] = 1; area++; }
+      lab.delete();
+      debug.cand.push({ k, list, mem: Float32Array.from(given), lost, lead: Float32Array.from(lead), seed: Float32Array.from(seed), bin: Float32Array.from(bin), FK, T });
+      if (!cnt) continue;
+      // the pieces given, each with a short skirt, and only as far as this photo is the sharper one
+      const r = Math.max(1, Math.round(PATCH_NEAR * long / 3)), wide = dilateMask(cv, given, tw, th, r), M = blurArr(cv, Float32Array.from(wide), tw, th, Math.max(0.8, r / 2));
+      for (let q = 0; q < N; q++) {
+        // ...and only where no other photo than the base is the sharper one (its detail would be refused with the base's)
+        let o = 0; for (const j of idx) if (j !== ref && j !== k && Fb[j][q] > o) o = Fb[j][q];
+        M[q] = (given[q] ? 1 : Math.min(1, M[q])) * (o > 0 ? smooth01(FKb[q] / (FKb[q] + o + 1e-12), 0.45, 0.55) : 1);
+      }
+      owners.push({ k, M, mask: masks[k], count: cnt, area: area / N, mass });
+    }
+    owners.sort((a, b) => b.mass - a.mass);
+    for (let i = 1; i < owners.length; i++) for (let j = 0; j < i; j++) { const A = owners[i].M, B = owners[j].M; for (let q = 0; q < N; q++) A[q] *= 1 - B[q]; }
+    return { owners, debug };
+  }
+
   function planValue(q) { return q <= PLAN_LO ? 0 : q >= PLAN_HI ? 1 : Math.log(q / PLAN_LO) / Math.log(PLAN_HI / PLAN_LO); }
 
   /** Agreement of two plan maps, 0..1 per pixel (as ghostHalf: both softened, so focus alone doesn't count). */
@@ -3228,7 +3403,8 @@
       const quarter = m => { const o = new cv.Mat(); cv.resize(m, o, new cv.Size(0, 0), qs, qs, m.type() === cv.CV_8U ? cv.INTER_NEAREST : cv.INTER_AREA); return o; };
       const gF = Fp(cv, a.wg), thumb = quarter(gF), wmi = unpark(cv, a.wm), mT = quarter(wmi);
       const fT = focusMeasure(cv, thumb, 2), bT = nccBand(cv, thumb, 1);
-      const res = { maskT: new Uint8Array(mT.data), sharpT: cv.mean(fT)[0], bandT: Float32Array.from(bT.data32F), focusT: Float32Array.from(fT.data32F) };
+      const res = { maskT: new Uint8Array(mT.data), sharpT: cv.mean(fT)[0], bandT: Float32Array.from(bT.data32F), focusT: Float32Array.from(fT.data32F),
+        tw: fT.cols, th: fT.rows, greyT: a.pieces ? Float32Array.from(thumb.data32F) : null };
       mT.delete(); bT.delete(); thumb.delete();
       const curH = halfOf(cv, gF, hw, hh); gF.delete();
       const g = ghostHalf(cv, rc.blurHalf, curH), cover = coverMap(cv, wmi, hw, hh); wmi.delete();
