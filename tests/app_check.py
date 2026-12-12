@@ -47,5 +47,21 @@ with sync_playwright() as p:
     print('meta note:', page.inner_text('#metaNote'))
     print('exif:', json.dumps(exif_summary(first)))
     print('no Retouch left on the page:', page.locator('#retouchBtn, #retouch').count() == 0)
+    # the close-up: dragged in fractions of a pixel, as a phone's touch does (a fractional
+    # position used to make its tile a pixel too big and throw on every frame after)
+    page.locator('#loupe').scroll_into_view_if_needed()
+    box = page.locator('#loupe').bounding_box()
+    x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+    before = len(errors)
+    page.evaluate("window.__xs = []; document.getElementById('loupe').addEventListener('pointermove', e => window.__xs.push(e.clientX))")
+    page.mouse.move(x, y); page.mouse.down()
+    for k in range(1, 9):
+        page.mouse.move(x - 13.37 * k, y - 7.71 * k); page.wait_for_timeout(40)
+    page.mouse.up(); page.wait_for_timeout(300)
+    page.fill('#sharp', '120'); page.dispatch_event('#sharp', 'input'); page.wait_for_timeout(300)
+    xs = page.evaluate('window.__xs')
+    print('loupe drag: pointer x', ', '.join(f'{v:.2f}' for v in xs[:4]), '...',
+          '| errors during drag:', errors[before:] or 'none')
+    page.screenshot(path=f'{out}/3-loupe-dragged.png')
     print('page errors:', errors or 'none')
     b.close()

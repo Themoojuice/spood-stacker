@@ -2425,12 +2425,11 @@
       const R0 = new Uint8Array(N); for (let k = 0; k < N; k++) { R0[k] = removed[k] > LINE_CORE ? 1 : 0; if (removed[k] > 0.5) softShare++; }
       const R = dilateMask(cv, R0, lw, lh, 3);
       for (let k2 = 0; k2 < n; k2++) {
-        if (k2 === r) continue;
-        // a photo that holds a sharper version is left alone only around that version (it was
-        // left alone everywhere, so its soft copy of another moved part stayed)
-        const keepU = up[k2] && up[k2].some(v => v) ? dilateMask(cv, up[k2], lw, lh, 3) : null;
+        // (a photo that holds a sharper version is left alone everywhere: leaving it alone only
+        // around that version took out real background texture in the two-burst scene, -0.005 SSIM)
+        if (k2 === r || (up[k2] && up[k2].some(v => v))) continue;
         const e = best[k2].e, c = cov[k2], g = ghost[k2] || (ghost[k2] = new Float32Array(N));
-        for (let k = 0; k < N; k++) if (R[k] && !(keepU && keepU[k])) { const v = c[k] * smooth01(e[k], LINE_T0, LINE_T1); if (v > g[k]) g[k] = v; }
+        for (let k = 0; k < N; k++) if (R[k]) { const v = c[k] * smooth01(e[k], LINE_T0, LINE_T1); if (v > g[k]) g[k] = v; }
       }
     }
     G.forEach(m => m.delete()); supR.length = 0;
