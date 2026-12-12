@@ -2541,10 +2541,6 @@
     // detail - a moved leg's outline - went into the stack.)
     const bestE = sizes.slice(0, FINE).map(([w, h]) => new Float32Array(w * h));
     const bestC = sizes.slice(0, FINE).map(([w, h]) => new Float32Array(w * h * 3));
-    // each photo's largest E x G in every 16 x 16 block of each fine level: pass 2 skips a photo
-    // (or a level of it) that can't come within MERGE_FROM of the best anywhere (see below)
-    const nb = sizes.slice(0, FINE).map(([w, h]) => [Math.ceil(w / 16), Math.ceil(h / 16)]);
-    const blockMax = [];
     const noise = stats ? stats.noise.slice() : new Array(FINE).fill(Infinity);
     const ghostPyr = i => {
       const wF = f32(cv, weights[i]), gf = new cv.Mat(); cv.resize(wF, gf, new cv.Size(W, H), 0, 0, cv.INTER_LINEAR); wF.delete();
@@ -2569,14 +2565,9 @@
             const smp = []; for (let k = 0, p = 0; k < E.length; k += 37, p += 111) if (G[k] > 0.5) smp.push(Math.abs(C2[p]) + Math.abs(C2[p + 1]) + Math.abs(C2[p + 2]));
             if (smp.length > 100) { smp.sort((x, y) => x - y); noise[L] = Math.min(noise[L], smp[smp.length >> 2]); }
           }
-          const [w, h] = sizes[L], [bw] = nb[L], bm = (blockMax[i] || (blockMax[i] = []))[L] = new Float32Array(bw * nb[L][1]);
-          for (let y = 0, k = 0, p = 0; y < h; y++) {
-            const row = (y >> 4) * bw;
-            for (let x = 0; x < w; x++, k++, p += 3) {
-              const v = E[k] * G[k];
-              if (v > BE[k]) { BE[k] = v; BC[p] = C2[p]; BC[p + 1] = C2[p + 1]; BC[p + 2] = C2[p + 2]; }
-              const b = row + (x >> 4); if (v > bm[b]) bm[b] = v;
-            }
+          for (let k = 0, p = 0; k < E.length; k++, p += 3) {
+            const v = E[k] * G[k];
+            if (v > BE[k]) { BE[k] = v; BC[p] = C2[p]; BC[p + 1] = C2[p + 1]; BC[p + 2] = C2[p + 2]; }
           }
           e.delete();
         }
@@ -2595,31 +2586,11 @@
     const num = sizes.slice(0, FINE).map(([w, h]) => new Float32Array(w * h * 3));
     const den = sizes.slice(0, FINE).map(([w, h]) => new Float32Array(w * h));
     const count = debug ? new Uint8Array(sizes[1][0] * sizes[1][1]) : null;
-    // Which photos (and levels) can contribute at all. At a spot a photo is merged only where its
-    // E x G is at least MERGE_FROM x the best there; if in every block its largest E x G is under
-    // MERGE_FROM x the smallest best in that block (spots with no best are skipped anyway), it is
-    // under it at every spot of the block. So leaving such a photo or level out changes nothing
-    // (a hair of margin for the float rounding of the stored values); it only saves the work of
-    // reading it back and rebuilding its pyramid: in a strip, most photos are out of focus.
-    const minBest = bestE.map((BE, L) => {
-      const [w, h] = sizes[L], [bw, bh] = nb[L], m = new Float32Array(bw * bh).fill(Infinity);
-      for (let y = 0, k = 0; y < h; y++) { const row = (y >> 4) * bw; for (let x = 0; x < w; x++, k++) { const v = BE[k]; if (v > 0 && v < m[row + (x >> 4)]) m[row + (x >> 4)] = v; } }
-      return m;
-    });
-    const useLevel = blockMax.map(bmL => bmL.map((bm, L) => {
-      const mb = minBest[L];
-      for (let b = 0; b < bm.length; b++) if (bm[b] > 0 && bm[b] * (1 + 1e-5) >= MERGE_FROM * mb[b]) return true;
-      return false;
-    }));
-    blockMax.length = 0;
-    let skipped = 0;
     for (let i = 0; i < n; i++) {
-      if (!useLevel[i].some(Boolean)) { skipped++; progress(0.68 + (i + 1) / n * 0.28); continue; }
       const im = unpark(cv, imgs8[i]), f = new cv.Mat(); im.convertTo(f, cv.CV_32FC3, 1 / 255); im.delete();
       const lp = lapPyr(cv, f, FINE);
       const gg = ghostPyr(i);
       for (let L = 0; L < FINE; L++) {
-        if (!useLevel[i][L]) continue;
         const e = bandEnergy(cv, lp[L]), E = e.data32F, C = lp[L].data32F, G = gg[L].data32F;
         const BE = bestE[L], BC = bestC[L], NU = num[L], DE = den[L];
         const lim = ROBUST * (isFinite(noise[L]) ? Math.max(noise[L], 1e-4) : 0.01);
@@ -2640,7 +2611,7 @@
       progress(0.68 + (i + 1) / n * 0.28);
       await tick();
     }
-    if (debug) debug('merged', { width: sizes[1][0], height: sizes[1][1], count, skipped });
+    if (debug) debug('merged', { width: sizes[1][0], height: sizes[1][1], count });
 
     // --- blend fine levels, collapse ---
     for (let L = 0; L < FINE; L++) {
