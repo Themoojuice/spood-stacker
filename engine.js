@@ -3316,7 +3316,10 @@
         // the photo and its mask through the same correction, sharing each band's maps
         const wsrc = unpark(cv, a.img), mf = new cv.Mat(); wmCur.convertTo(mf, cv.CV_32F);
         field.remap(cv, [
-          { src: wsrc, interp: cv.INTER_LANCZOS4, sink: (y0, m) => parkRows(a.img, y0, m) },
+          // bicubic, like the warp (the photo is resampled a second time here: Lanczos amplified the
+          // first pass's ringing, at about four times the work; bicubic measured as sharp or sharper
+          // against the truth on every synthetic scene, +0.05 dB on bark, dense and night)
+          { src: wsrc, interp: cv.INTER_CUBIC, sink: (y0, m) => parkRows(a.img, y0, m) },
           { src: mf, interp: cv.INTER_LINEAR, sink: (y0, mr) => {
             const mb = new cv.Mat(); cv.threshold(mr, mb, 0.5, 1, cv.THRESH_BINARY);
             const b8 = new cv.Mat(); mb.convertTo(b8, cv.CV_8U); mb.delete(); parkRows(a.wm, y0, b8); b8.delete();
