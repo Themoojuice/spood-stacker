@@ -21,11 +21,27 @@ class HelperPool {
         if ('progress' in m) { const job = this.pending.get(m.id); if (job && job.onProgress) job.onProgress(m.progress); return; }
         const job = this.pending.get(m.id); this.pending.delete(m.id);
         if (m.heap) this.heaps.set(w, m.heap);
-        if (job.broadcast) job.w = null; else this.idle.push(w);
+        if (!job) return;                                  // (a job already given up on: its helper failed)
+        if (!job.broadcast) this.idle.push(w);
         if (m.error) job.reject(new Error(m.error)); else job.resolve(m.result);
         this.pump();
       };
-      w.onerror = e => { e.preventDefault(); resolve(); for (const job of this.pending.values()) job.reject(new Error(e.message || 'A helper stopped.')); this.pending.clear(); };
+      // A helper that fails outside a task (its script or OpenCV didn't load, or it crashed) is
+      // taken out of the pool. Only its own jobs fail, with its message (so a memory error still
+      // reads as one and the page retries on fewer cores); the other helpers' jobs carry on, and
+      // later broadcasts (open/close the scratch file) skip it, so closing can't wait on it forever.
+      w.onerror = e => {
+        e.preventDefault(); resolve();
+        const err = new Error(e.message || 'A helper stopped.');
+        try { w.terminate(); } catch (x) { /* already gone */ }
+        this.workers = this.workers.filter(x => x !== w); this.idle = this.idle.filter(x => x !== w); this.heaps.delete(w);
+        for (const [id, job] of this.pending) {
+          if (job.w !== w) continue;
+          this.pending.delete(id);
+          if (job.broadcast) job.resolve(null); else job.reject(err);
+        }
+        if (!this.workers.length) { for (const job of this.queue) job.reject(err); this.queue = []; }
+      };
     })));
   }
   get size() { return this.workers.length; }
@@ -33,7 +49,7 @@ class HelperPool {
   pump() {
     while (this.idle.length && this.queue.length) {
       const w = this.idle.pop(), job = this.queue.shift();
-      this.pending.set(job.id, job);
+      job.w = w; this.pending.set(job.id, job);
       w.postMessage({ id: job.id, name: job.name, args: job.args });
     }
   }
@@ -41,7 +57,7 @@ class HelperPool {
   /** the same message to every helper (open or close the scratch file), once none is busy */
   all(msg) {
     return Promise.all(this.workers.map(w => new Promise((resolve, reject) => {
-      const id = ++this.seq; this.pending.set(id, { resolve, reject, broadcast: true });
+      const id = ++this.seq; this.pending.set(id, { resolve, reject, broadcast: true, w });
       w.postMessage(Object.assign({ id }, msg));
     })));
   }
@@ -177,7 +193,7 @@ async function scratchStore(shared) {
     },
     set(h, off, u) {
       if (h.mem) { if (u.buffer !== h.mem.buffer || u.byteOffset !== h.mem.byteOffset + off) h.mem.set(u, off); return; }
-      ah.write(u, { at: h.at + off });
+      if (ah.write(u, { at: h.at + off }) !== u.length) throw new Error('No space available: a short write to scratch storage.');
     },
     drop(h) {
       if (!h || h.dropped) return;

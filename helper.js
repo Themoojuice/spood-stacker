@@ -9,7 +9,7 @@ const store = {
   shareable: true,
   get(h, off = 0, len = h.len - off) { const b = new Uint8Array(len); if (ah.read(b, { at: h.at + off }) !== len) throw new Error('Could not read back a photo from scratch storage.'); return b; },
   read(h, off, dst) { if (ah.read(dst, { at: h.at + off }) !== dst.length) throw new Error('Could not read back a photo from scratch storage.'); },
-  set(h, off, u) { ah.write(u, { at: h.at + off }); }
+  set(h, off, u) { if (ah.write(u, { at: h.at + off }) !== u.length) throw new Error('No space available: a short write to scratch storage.'); }
 };
 
 onmessage = async e => {

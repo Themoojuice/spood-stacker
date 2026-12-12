@@ -610,6 +610,9 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
     }
     return { x: bx, y: by };
   }
+  let loupeOff = null, loupeRaf = 0;
+  /** one redraw per frame, however many moves and slider steps arrive in it */
+  const scheduleLoupe = () => { if (!loupeRaf) loupeRaf = requestAnimationFrame(() => { loupeRaf = 0; drawLoupe(); }); };
   function drawLoupe() {
     const cv = $('loupe'), px = basePixels;
     if (!px || S.done.hidden) return;
@@ -618,10 +621,15 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
     const w = Math.min(px.width, Math.ceil(r.width)), h = Math.min(px.height, Math.ceil(r.height));   // one image pixel per CSS pixel
     if (!loupeAt) loupeAt = busiestSpot(px, w, h);
     loupeAt.x = Math.max(0, Math.min(px.width - w, loupeAt.x)); loupeAt.y = Math.max(0, Math.min(px.height - h, loupeAt.y));
-    const t = SpoodSharpen.tile(px.data, px.width, px.height, amount(), loupeAt.x, loupeAt.y, loupeAt.x + w, loupeAt.y + h);
-    const off = new OffscreenCanvas(w, h); off.getContext('2d').putImageData(new ImageData(t, w, h), 0, 0);
+    // a drag moves in fractions of a pixel on a phone (pointer positions are in CSS pixels); the
+    // spot keeps the fraction, the tile is cut on whole pixels (a fractional start made it a
+    // pixel wider and taller than w x h, and ImageData threw)
+    const x0 = Math.round(loupeAt.x), y0 = Math.round(loupeAt.y);
+    const t = SpoodSharpen.tile(px.data, px.width, px.height, amount(), x0, y0, x0 + w, y0 + h);
+    if (!loupeOff || loupeOff.width !== w || loupeOff.height !== h) loupeOff = new OffscreenCanvas(w, h);
+    loupeOff.getContext('2d').putImageData(new ImageData(t, w, h), 0, 0);
     const g = cv.getContext('2d'); g.imageSmoothingEnabled = false;
-    g.drawImage(off, 0, 0, w, h, 0, 0, w * dpr, h * dpr);
+    g.drawImage(loupeOff, 0, 0, w, h, 0, 0, w * dpr, h * dpr);
   }
   (() => {
     const cv = $('loupe'); let drag = null;
@@ -629,24 +637,27 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
     cv.addEventListener('pointermove', e => {
       if (!drag || !loupeAt) return;
       loupeAt.x -= e.clientX - drag.x; loupeAt.y -= e.clientY - drag.y; drag = { x: e.clientX, y: e.clientY };
-      requestAnimationFrame(drawLoupe);
+      scheduleLoupe();
     });
     const up = () => { drag = null; };
     cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
-    addEventListener('resize', () => requestAnimationFrame(drawLoupe));
+    addEventListener('resize', scheduleLoupe);
   })();
-  $('sharp').addEventListener('input', () => { sharpAmt = +$('sharp').value; $('sharpVal').textContent = sharpAmt + '%'; requestAnimationFrame(drawLoupe); });
+  $('sharp').addEventListener('input', () => { sharpAmt = +$('sharp').value; $('sharpVal').textContent = sharpAmt + '%'; scheduleLoupe(); });
   $('sharp').addEventListener('change', async () => {
     try { localStorage.setItem(SHARP_KEY, String(sharpAmt)); } catch (e) { /* private mode */ }
     if (!basePixels || !result || resultAmt === sharpAmt) return;
     if (refinish) return;                       // one at a time; the loop picks up the latest value
     refinish = (async () => {
-      while (basePixels && resultAmt !== sharpAmt) {
-        const a = sharpAmt;
+      while (basePixels && result && resultAmt !== sharpAmt) {
+        // Stack again (or a wet/silk re-stack) can clear the result while the JPEG is being made:
+        // what is needed afterwards is noted first, and a stale version is dropped
+        const a = sharpAmt, px = basePixels, name = result.name;
         $('savedNote').textContent = 'Applying the new sharpening…';
-        const b = await makeJpeg(basePixels, a / 100);
+        const b = await makeJpeg(px, a / 100);
+        if (basePixels !== px || !result) return;
         resultAmt = a;
-        await setResult(b, result.name, basePixels.width, basePixels.height);
+        await setResult(b, name, px.width, px.height);
       }
       $('savedNote').textContent = 'Sharpening changed. Tap Save again to save this version.';
       $('save').classList.add('primary'); $('save').classList.remove('ghost');
@@ -691,7 +702,7 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
     setProgress(1, 'Done');
     stackFinished();
     S.work.hidden = true; S.done.hidden = false;
-    requestAnimationFrame(drawLoupe);
+    scheduleLoupe();
     $('tameBox').hidden = !!lastTame;                      // offered only after a stack made without it
     $('silkBox').hidden = lastSubject === 'silk';
     if (SUBJECT_TAG[lastSubject]) $('resultInfo').textContent += ' · ' + SUBJECT_TAG[lastSubject];

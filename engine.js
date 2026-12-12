@@ -1292,7 +1292,7 @@
       matches within thr of the best one. Tolerates the parallax a full homography
       fit with a tight threshold rejects. */
   function similarityInliers(p1, p2, thr) {
-    const n = p1.length / 2; if (n < 2) return [];
+    const n = p1.length / 2; if (n < 2) return { keep: [], model: null };
     let seed = 12345; const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
     const t2 = thr * thr; let bestN = 0, bestM = null;
     const count = (a, b, tx, ty) => {
