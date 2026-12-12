@@ -10,6 +10,7 @@ importScripts('cvload.js', 'exif.js', 'engine.js');
 const HELPERS = new URLSearchParams(self.location.search).has('helpers')            // a test can set the number
   ? Math.max(0, Math.min(8, +new URLSearchParams(self.location.search).get('helpers') || 0))
   : Math.min(4, Math.max(1, navigator.hardwareConcurrency || 4), (navigator.deviceMemory || 8) <= 4 ? 2 : 4);
+const HELPER_REST_MS = 12000;   // after a stack, fresh helpers start this much later (see the end of onmessage)
 class HelperPool {
   constructor(n) {
     this.workers = []; this.idle = []; this.queue = []; this.pending = new Map(); this.seq = 0; this.heaps = new Map();
@@ -21,11 +22,27 @@ class HelperPool {
         if ('progress' in m) { const job = this.pending.get(m.id); if (job && job.onProgress) job.onProgress(m.progress); return; }
         const job = this.pending.get(m.id); this.pending.delete(m.id);
         if (m.heap) this.heaps.set(w, m.heap);
-        if (job.broadcast) job.w = null; else this.idle.push(w);
+        if (!job) return;                                  // (a job already given up on: its helper failed)
+        if (!job.broadcast) this.idle.push(w);
         if (m.error) job.reject(new Error(m.error)); else job.resolve(m.result);
         this.pump();
       };
-      w.onerror = e => { e.preventDefault(); resolve(); for (const job of this.pending.values()) job.reject(new Error(e.message || 'A helper stopped.')); this.pending.clear(); };
+      // A helper that fails outside a task (its script or OpenCV didn't load, or it crashed) is
+      // taken out of the pool. Only its own jobs fail, with its message (so a memory error still
+      // reads as one and the page retries on fewer cores); the other helpers' jobs carry on, and
+      // later broadcasts (open/close the scratch file) skip it, so closing can't wait on it forever.
+      w.onerror = e => {
+        e.preventDefault(); resolve();
+        const err = new Error(e.message || 'A helper stopped.');
+        try { w.terminate(); } catch (x) { /* already gone */ }
+        this.workers = this.workers.filter(x => x !== w); this.idle = this.idle.filter(x => x !== w); this.heaps.delete(w);
+        for (const [id, job] of this.pending) {
+          if (job.w !== w) continue;
+          this.pending.delete(id);
+          if (job.broadcast) job.resolve(null); else job.reject(err);
+        }
+        if (!this.workers.length) { for (const job of this.queue) job.reject(err); this.queue = []; }
+      };
     })));
   }
   get size() { return this.workers.length; }
@@ -33,7 +50,7 @@ class HelperPool {
   pump() {
     while (this.idle.length && this.queue.length) {
       const w = this.idle.pop(), job = this.queue.shift();
-      this.pending.set(job.id, job);
+      job.w = w; this.pending.set(job.id, job);
       w.postMessage({ id: job.id, name: job.name, args: job.args });
     }
   }
@@ -41,13 +58,18 @@ class HelperPool {
   /** the same message to every helper (open or close the scratch file), once none is busy */
   all(msg) {
     return Promise.all(this.workers.map(w => new Promise((resolve, reject) => {
-      const id = ++this.seq; this.pending.set(id, { resolve, reject, broadcast: true });
+      const id = ++this.seq; this.pending.set(id, { resolve, reject, broadcast: true, w });
       w.postMessage(Object.assign({ id }, msg));
     })));
   }
 }
-let pool = null;
-cvReady.then(() => { try { pool = HELPERS ? new HelperPool(HELPERS) : null; } catch (e) { pool = null; } });
+let pool = null, warmTimer = 0;
+/** start the helpers if they aren't running (or starting) */
+function warm() {
+  clearTimeout(warmTimer); warmTimer = 0;
+  if (!pool && HELPERS) { try { pool = new HelperPool(HELPERS); } catch (e) { pool = null; } }
+}
+cvReady.then(warm);
 
 cvReady.then(() => postMessage({ type: 'ready', simd: SIMD }));
 
@@ -177,7 +199,7 @@ async function scratchStore(shared) {
     },
     set(h, off, u) {
       if (h.mem) { if (u.buffer !== h.mem.buffer || u.byteOffset !== h.mem.byteOffset + off) h.mem.set(u, off); return; }
-      ah.write(u, { at: h.at + off });
+      if (ah.write(u, { at: h.at + off }) !== u.length) throw new Error('No space available: a short write to scratch storage.');
     },
     drop(h) {
       if (!h || h.dropped) return;
@@ -206,6 +228,7 @@ self.onmessage = async ev => {
   // the page's "Clear temporary memory"
   if (ev.data && ev.data.type === 'mem') { postMessage({ type: 'mem', heap: cv.HEAP8.length }); return; }
   const { files, taken, opts } = ev.data;
+  if (!opts.noHelpers) warm();
   if (pool && !opts.noHelpers) await pool.ready;
   const wantHelpers = pool && pool.size > 0 && !opts.noHelpers;
   const maxHelpers = opts.maxHelpers === undefined ? Infinity : opts.maxHelpers;
@@ -277,7 +300,10 @@ self.onmessage = async ev => {
     if (helpers) await pool.all({ type: 'close' }).catch(() => {});
     if (store) await store.close();
     // fresh helpers for the next stack: a WebAssembly heap never shrinks, so this hands their
-    // memory back now (to the page, the rest of the phone) instead of holding it
-    if (pool) { pool.stop(); pool = new HelperPool(HELPERS); }
+    // memory back now (to the page, the rest of the phone) instead of holding it. The new ones
+    // start a little later, not while the JPEG is being made and the maths view ends its film
+    // (four OpenCV starts at once competed with both); a stack asked for before then starts them.
+    if (pool) { pool.stop(); pool = null; }
+    clearTimeout(warmTimer); warmTimer = setTimeout(warm, HELPER_REST_MS);
   }
 };

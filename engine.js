@@ -328,6 +328,9 @@
       const done = at('align', 1), at2 = progressPlan(live.length, W, H, opts.stripRows && H > opts.stripRows ? opts.stripRows : 0, pool), base = at2('align', 1);
       at = (k, f) => k === 'read' || k === 'order' || k === 'align' ? (k === 'align' ? done : at2(k, f)) : done + (1 - done) * (at2(k, f) - base) / Math.max(1e-9, 1 - base);
     }
+    // gaps in time from the reference's moment (which needn't be the largest burst): which
+    // photos count as "taken at another moment" from here on (patch refusal, the reasons given)
+    const apart = moment.from(ref);
     // warped a band of rows at a time, straight into the parked copy (each output row depends
     // only on the line-up, so the bands join exactly)
     const warped = new Array(n), wmask = new Array(n), wjobs = [];
@@ -423,7 +426,7 @@
       if (opts.tame && inl[i] >= 40 && !rough[i]) { say(`photo ${i + 1}: lined up from its ${inl[i]} matched features (the fine-tune disagreed)`); continue; }
       if (inl[i] < WEAK_MATCH * inlBest) {
         keep[i] = false;
-        why[i] = moment.apart[i] ? `taken ${gapText(moment.apart[i])} the others, and the subject had moved`
+        why[i] = apart[i] ? `taken ${gapText(apart[i])} the others, and the subject had moved`
           : `matched the others poorly (${inl[i]} matches against ${inlBest}): the subject or camera moved`;
       }
     }
@@ -432,7 +435,7 @@
     const qs = Math.min(0.25, 1000 / Math.max(W, H));     // quarter size, at most 1000 px across
     const sres = new Array(n).fill(null);
     (await each('select', live.map(i => ({ wg: wg[i], wm: wmask[i], trust: trust[i], wgRef: wg[ref], key: refKey, W, H, hw, hh, qs, judge: i !== ref,
-      patch: i !== ref && !!moment.apart[i] && !opts.noPatch,
+      patch: i !== ref && !!apart[i] && !opts.noPatch,
       shine: shine ? { aw: shine.aw, ah: shine.ah, E: shine.E[i], D: shine.D[i] } : null })),
       k => progress(at('select', 0.85 * k / live.length), 'Choosing photos'))).forEach((r, k) => { sres[live[k]] = r; });
     for (const i of live) { STORE.drop(trust[i].h); trust[i] = null; }
@@ -464,7 +467,7 @@
       const r = sres[i];
       if (!r) { usable[i] = null; continue; }           // left out by the plan (3a)
       if (keep[i] && i !== ref) {
-        const gap = moment.apart[i];
+        const gap = apart[i];
         if (opts.keepAll) { /* test hook: judge nothing here */ }
         else if (r.m < 0.25) { keep[i] = false; why[i] = 'the spider moved too much in it'; }
         else if (r.sm < (opts.tame ? SUBJECT_MOVED_TAME : SUBJECT_MOVED)) { keep[i] = false; why[i] = gap ? `taken ${gapText(gap)} the others, and the subject had moved` : 'the subject moved between photos'; if (opts.tame) say(`photo ${i + 1}: agrees with the reference ${r.sm.toFixed(2)} where sharp (needs ${SUBJECT_MOVED_TAME})`); }
@@ -519,7 +522,7 @@
     // (not with a repeating pattern in view: an insect screen is a whole background of lines, shifted by parallax)
     if (!opts.noLines && !repeating && idx.length > 1) {
       progress(at('lines', 0), 'Finding moved antennae');
-      const ml = await movedLines(cv, keptGray, keptMask, idx.indexOf(ref), W, H, hw, hh);
+      const ml = await movedLines(cv, keptGray, keptMask, idx.indexOf(ref), W, H, hw, hh, weights);
       if (ml) {
         ml.gates.forEach((g, k) => {
           if (!g) return;
@@ -816,20 +819,26 @@
   function moments(frames) {
     const n = frames.length, apart = new Array(n).fill(0);
     const timed = [...Array(n).keys()].filter(i => Number.isFinite(frames[i].taken)).sort((a, b) => frames[a].taken - frames[b].taken);
-    if (timed.length < 2) return { apart, groups: 1, split: false };
+    if (timed.length < 2) return { apart, groups: 1, split: false, from: () => apart };
     const groups = [[timed[0]]];
     for (let k = 1; k < timed.length; k++) {
       if (frames[timed[k]].taken - frames[timed[k - 1]].taken > MOMENT_GAP) groups.push([]);
       groups[groups.length - 1].push(timed[k]);
     }
-    if (groups.length === 1) return { apart, groups: 1, split: false };
+    if (groups.length === 1) return { apart, groups: 1, split: false, from: () => apart };
     // main = largest group; ties go to the earlier one
     const main = groups.reduce((a, g) => (g.length > a.length ? g : a), groups[0]);
     const t0 = frames[main[0]].taken, t1 = frames[main[main.length - 1]].taken;
-    for (const g of groups) if (g !== main) for (const i of g) {
-      const t = frames[i].taken; apart[i] = t > t1 ? t - t1 : t - t0;
-    }
-    return { apart, groups: groups.length, split: true };
+    const gaps = home => {
+      const a = new Array(n).fill(0), u0 = frames[home[0]].taken, u1 = frames[home[home.length - 1]].taken;
+      for (const g of groups) if (g !== home) for (const i of g) { const t = frames[i].taken; a[i] = t > u1 ? t - u1 : t - u0; }
+      return a;
+    };
+    for (const [i, v] of gaps(main).entries()) apart[i] = v;
+    // the gaps measured from the reference's own moment, once the reference is settled (it can
+    // come from another moment than the largest one: the plan, the rehearsal, or chosen by hand)
+    const from = r => { const home = groups.find(g => g.includes(r)); return !home || home === main ? apart : gaps(home); };
+    return { apart, groups: groups.length, split: true, from };
   }
 
   function gapText(ms) {
@@ -1292,7 +1301,7 @@
       matches within thr of the best one. Tolerates the parallax a full homography
       fit with a tight threshold rejects. */
   function similarityInliers(p1, p2, thr) {
-    const n = p1.length / 2; if (n < 2) return [];
+    const n = p1.length / 2; if (n < 2) return { keep: [], model: null };
     let seed = 12345; const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
     const t2 = thr * thr; let bestN = 0, bestM = null;
     const count = (a, b, tx, ty) => {
@@ -1396,7 +1405,13 @@
     const s = Math.min(1, 1024 / Math.max(g.cols, g.rows));
     const r = new cv.Mat(); cv.resize(g, r, new cv.Size(0, 0), s, s, cv.INTER_AREA);
     const b = new cv.Mat(); cv.GaussianBlur(r, b, new cv.Size(0, 0), 6, 6);
-    const hp = new cv.Mat(); cv.subtract(r, b, hp); b.delete(); r.delete();
+    const hp0 = new cv.Mat(); cv.subtract(r, b, hp0); b.delete(); r.delete();
+    // padded (with zeros) to a size the DFT does fast: a 16:9 frame shrinks to 577 rows, a prime,
+    // and a prime-sized DFT took 13x as long (577x1024: 158 ms against 12 ms at 576)
+    const pw = cv.getOptimalDFTSize(hp0.cols), ph = cv.getOptimalDFTSize(hp0.rows), hp = new cv.Mat();
+    if (pw === hp0.cols && ph === hp0.rows) hp0.copyTo(hp);
+    else cv.copyMakeBorder(hp0, hp, 0, ph - hp0.rows, 0, pw - hp0.cols, cv.BORDER_CONSTANT, new cv.Scalar(0));
+    hp0.delete();
     const W = hp.cols, H = hp.rows;
     const F = new cv.Mat(); cv.dft(hp, F, cv.DFT_COMPLEX_OUTPUT); hp.delete();
     const Fd = F.data32F;
@@ -1811,6 +1826,7 @@
   const GLARE_LIFT = 0.15;          // ...and this much brighter than the surface around it (blur 12)
   const GLARE_EXCESS = 0.05;        // its photo is this much brighter there (blur 4) than another photo
   const GLARE_SHARP = 0.5;          // ...and that other photo is at least this sharp there, relative to it
+  const SHINE_K = 4;                // how many of the darkest photos at a spot are tried as that other photo
   const GLARE_YIELD = 0.9;          // a photo's weight where its glare can be replaced: x (1 - this)
   const GLARE_SPOT = 600;           // the movement checks look past glare spots up to this many pixels (about a 28 px disc)
   const GAIN_MAX = 1.35;            // relighting stays within 1/1.35 .. 1.35...
@@ -1956,23 +1972,29 @@
       for (let q = 0; q < N; q++) NB[q] /= DB[q] + 1e-6;
       db.delete(); return nb;
     };
-    const lo1 = new Float32Array(N).fill(Infinity), lo2 = new Float32Array(N).fill(Infinity), arg = new Uint8Array(N);
-    const f1 = new Float32Array(N), f2 = new Float32Array(N);
+    // The SHINE_K darkest photos at each spot (whiteness, sharpness, which photo), darkest first.
+    // Checking only the darkest other photo missed glare whenever that one was blurred and a
+    // slightly brighter photo had the surface sharp: now any of the darkest few will do.
+    const K = Math.min(SHINE_K, n), loK = new Float32Array(N * K).fill(Infinity), fK = new Float32Array(N * K), aK = new Uint8Array(N * K);
     for (let i = 0; i < n; i++) {
       const b = blurredL(i), Mi = b.data32F, fs = surfaceSharp(i), Fi = fs.data32F;
-      for (let q = 0; q < N; q++) {
+      for (let q = 0, o = 0; q < N; q++, o += K) {
         const v = Mi[q];
-        if (v < lo1[q]) { lo2[q] = lo1[q]; f2[q] = f1[q]; lo1[q] = v; f1[q] = Fi[q]; arg[q] = i; } else if (v < lo2[q]) { lo2[q] = v; f2[q] = Fi[q]; }
+        if (!(v < loK[o + K - 1])) continue;
+        let j = K - 1;
+        while (j > 0 && loK[o + j - 1] > v) { loK[o + j] = loK[o + j - 1]; fK[o + j] = fK[o + j - 1]; aK[o + j] = aK[o + j - 1]; j--; }
+        loK[o + j] = v; fK[o + j] = Fi[q]; aK[o + j] = i;
       }
       b.delete(); fs.delete();
     }
     const E = [], D = [];
     for (let i = 0; i < n; i++) {
       const b = blurredL(i), Mi = b.data32F, fs = surfaceSharp(i), Fi = fs.data32F, Ci = cand[i], d = new Uint8Array(N), e = new Uint8Array(N);
-      for (let q = 0; q < N; q++) {
+      for (let q = 0, o = 0; q < N; q++, o += K) {
         e[q] = small[i][q] || small[ref][q] ? 255 : 0;
-        const mine = arg[q] === i, other = mine ? lo2[q] : lo1[q], otherF = mine ? f2[q] : f1[q];
-        d[q] = Ci[q] && Mi[q] - other > GLARE_EXCESS && otherF >= GLARE_SHARP * Fi[q] ? 255 : 0;
+        if (!Ci[q]) continue;
+        const top = Mi[q] - GLARE_EXCESS, need = GLARE_SHARP * Fi[q];
+        for (let j = 0; j < K && loK[o + j] < top; j++) if (aK[o + j] !== i && fK[o + j] >= need) { d[q] = 255; break; }
       }
       fs.delete();
       b.delete();
@@ -2288,7 +2310,7 @@
       Returns null if nothing moved, else { gates: per photo, a Float32Array (hw x hh) of 0..1 to
       multiply its weight by, or null; copies: per photo, the share of the frame left out;
       soft: the share of the reference's own soft copies replaced }. */
-  async function movedLines(cv, grays, masks, r, W, H, hw, hh) {
+  async function movedLines(cv, grays, masks, r, W, H, hw, hh, usable = null) {
     const n = grays.length, s = Math.min(1, LINE_SIDE / Math.max(W, H));
     const lw = Math.max(16, Math.round(W * s)), lh = Math.max(16, Math.round(H * s)), N = lw * lh, size = new cv.Size(lw, lh);
     // greys at line size, lit like the reference (a torch held by hand lights each photo differently)
@@ -2303,12 +2325,25 @@
     }
     Lr.delete();
     // where each photo has pixels of its own, away from its edge
+    // (shrunk as 8-bit 0/255 and only then made float: a full-size float copy of each mask was
+    // 4 bytes a pixel, 200 MB at 50 MP, for a 0/1 map)
     const cov = masks.map(p => {
-      const m = unpark(cv, p), f = new cv.Mat(); m.convertTo(f, cv.CV_32F); m.delete();
-      const o = new cv.Mat(); cv.resize(f, o, size, 0, 0, cv.INTER_AREA); f.delete();
+      const m = unpark(cv, p); cv.threshold(m, m, 0, 255, cv.THRESH_BINARY);
+      const o8 = new cv.Mat(); cv.resize(m, o8, size, 0, 0, cv.INTER_AREA); m.delete();
+      const o = new cv.Mat(); o8.convertTo(o, cv.CV_32F, 1 / 255); o8.delete();
       const k = cv.Mat.ones(2 * LINE_COVER + 1, 2 * LINE_COVER + 1, cv.CV_8U); cv.erode(o, o, k); k.delete();
       const c = Float32Array.from(o.data32F); o.delete(); return c;
     });
+    // ...and where it may still contribute: a part another check already refused (a ghost, a
+    // patch from another moment) is no longer in the stack, so it neither hides another photo's
+    // moved copy nor stands in as the sharper version of one (taking the reference's copy out
+    // for a version that isn't used left a hole)
+    if (usable) for (let i = 0; i < n; i++) {
+      if (i === r || !usable[i]) continue;
+      const m = unpark(cv, usable[i]), o = new cv.Mat(); cv.resize(m, o, size, 0, 0, cv.INTER_AREA); m.delete();
+      const U = o.data, c = cov[i]; for (let k = 0; k < N; k++) if (U[k] < 64) c[k] = 0;
+      o.delete();
+    }
     await tick();
     const supR = lineSupport(cv, G[r]);
     const best = G.map((g, i) => lineBest(cv, g));
@@ -2318,6 +2353,8 @@
     const detR = detail(G[r]), sg = LINE_WIN / 3;
     // would a photo's line show in the stack? (the merge takes the sharpest photo's detail): the two
     // sharpest photos at each spot, from lightly blurred detail maps
+    // (each photo's detail map is made again below rather than kept: n of them at line size is
+    // up to ~90 MB held through this step, for ~15 ms of work each)
     const top1 = new Float32Array(N), top2 = new Float32Array(N), arg1 = new Int8Array(N).fill(-1), detB = [];
     for (let i = 0; i < n; i++) {
       const D = blurArr(cv, i === r ? detR : detail(G[i]), lw, lh, 2), c = cov[i]; detB.push(D);
@@ -2388,6 +2425,8 @@
       const R0 = new Uint8Array(N); for (let k = 0; k < N; k++) { R0[k] = removed[k] > LINE_CORE ? 1 : 0; if (removed[k] > 0.5) softShare++; }
       const R = dilateMask(cv, R0, lw, lh, 3);
       for (let k2 = 0; k2 < n; k2++) {
+        // (a photo that holds a sharper version is left alone everywhere: leaving it alone only
+        // around that version took out real background texture in the two-burst scene, -0.005 SSIM)
         if (k2 === r || (up[k2] && up[k2].some(v => v))) continue;
         const e = best[k2].e, c = cov[k2], g = ghost[k2] || (ghost[k2] = new Float32Array(N));
         for (let k = 0; k < N; k++) if (R[k]) { const v = c[k] * smooth01(e[k], LINE_T0, LINE_T1); if (v > g[k]) g[k] = v; }
@@ -2496,7 +2535,11 @@
     //     sharpest photo at each spot (and the noise level of each band) ---
     const sizes = pyrSizes(W, H);
     const acc = sizes.map(([w, h]) => new Float32Array(w * h * 3));
-    const bestE = sizes.slice(0, FINE).map(([w, h]) => new Float32Array(w * h).fill(-1));
+    // (0, not below: a spot only gets a "sharpest photo" from one that may contribute there and
+    // has some detail. Started at -1, a photo refused at a spot (weight 0) was recorded there
+    // when no usable photo had any detail, e.g. on a clipped black background, and its refused
+    // detail - a moved leg's outline - went into the stack.)
+    const bestE = sizes.slice(0, FINE).map(([w, h]) => new Float32Array(w * h));
     const bestC = sizes.slice(0, FINE).map(([w, h]) => new Float32Array(w * h * 3));
     const noise = stats ? stats.noise.slice() : new Array(FINE).fill(Infinity);
     const ghostPyr = i => {
@@ -2572,10 +2615,12 @@
 
     // --- blend fine levels, collapse ---
     for (let L = 0; L < FINE; L++) {
-      const T = tp[L].data32F, A = acc[L], B = bestC[L], NU = num[L], DE = den[L];
+      const T = tp[L].data32F, A = acc[L], B = bestC[L], BE = bestE[L], NU = num[L], DE = den[L];
       for (let k = 0, p = 0; k < T.length; k++, p += 3) {
         const a = T[k], d = DE[k];
-        const m0 = d > 0 ? NU[p] / d : B[p], m1 = d > 0 ? NU[p + 1] / d : B[p + 1], m2 = d > 0 ? NU[p + 2] / d : B[p + 2];
+        // nothing merged here (no usable photo has detail): the weighted average stays as it is
+        const own = d > 0 ? null : BE[k] > 0 ? B : A;
+        const m0 = own ? own[p] : NU[p] / d, m1 = own ? own[p + 1] : NU[p + 1] / d, m2 = own ? own[p + 2] : NU[p + 2] / d;
         A[p] = a * m0 + (1 - a) * A[p]; A[p + 1] = a * m1 + (1 - a) * A[p + 1]; A[p + 2] = a * m2 + (1 - a) * A[p + 2];
       }
       num[L] = den[L] = bestC[L] = bestE[L] = null;
@@ -2730,12 +2775,26 @@
     // the white point is never above the level where the first channel clips once the lamp's colour
     // is out (255 x the smallest gain): a lamp-lit area that clipped in the photo is white, not tinted
     const clip = 255 * Math.min(gain[0], gain[1], gain[2]);
-    const lo = Math.max(0, pct(lumH, 0.005, 4) * gl), hi = Math.min(clip, 255 * 1.2, Math.max(lo + 20, pct(lumH, 0.995, 4) * gl));
+    // (the black point stays at least 20 levels under the white one, even in a frame with almost
+    // nothing dark in it: otherwise the levelling below divides by zero or turns the picture over)
+    const lo = Math.min(Math.max(0, pct(lumH, 0.005, 4) * gl), Math.min(clip, 255 * 1.2) - 20);
+    const hi = Math.max(lo + 20, Math.min(clip, 255 * 1.2, pct(lumH, 0.995, 4) * gl));
     // the smooth log-brightness map, at 1/8 size, of the levelled picture
+    // Near-clipped pixels are held to the clip level exactly as the finish holds them (see
+    // eggFinish): measured without that, the clipped lamp sat higher in this map than in the
+    // picture, and the eggs and spiderlings beside it came out with a slightly dark rim.
     const k = 0.97 * 255 / (hi - lo), grid = new Float32Array(gw * gh), cnt = new Float32Array(gw * gh);
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
       const o = (y * w + x) * 3;
-      const l = Math.max(0.25, (0.299 * rgb[o] * gain[0] + 0.587 * rgb[o + 1] * gain[1] + 0.114 * rgb[o + 2] * gain[2] - lo) * k);
+      let r = rgb[o] * gain[0], g = rgb[o + 1] * gain[1], b = rgb[o + 2] * gain[2];
+      const mx = Math.max(rgb[o], rgb[o + 1], rgb[o + 2]);
+      if (mx > EGG_KNEE) {
+        const c = Math.min(1, (mx - EGG_KNEE) / (254 - EGG_KNEE));
+        if (r > clip) r -= (r - clip) * c;
+        if (g > clip) g -= (g - clip) * c;
+        if (b > clip) b -= (b - clip) * c;
+      }
+      const l = Math.max(0.25, (0.299 * r + 0.587 * g + 0.114 * b - lo) * k);
       const c = Math.min(gh - 1, (y * q / s) | 0) * gw + Math.min(gw - 1, (x * q / s) | 0); grid[c] += Math.log(l); cnt[c]++;
     }
     for (let c = 0; c < grid.length; c++) grid[c] = cnt[c] ? grid[c] / cnt[c] : 0;
@@ -3152,7 +3211,11 @@
         if (h.rough && r.ok) logs.push(`photo ${cur + 1}: framed well apart from the others; lined up by its overall shape first`);
         Hs.set(cur, r.H); done.push([cur, r.H, best, r.ok || !!r.skipped, !!h.rough]);
         logs.push(`photo ${cur + 1}: ${best} matches${r.skipped ? '' : `, fine-tune ${r.ok ? 'ok' : 'skipped'}`}`);
-        prev = cur; pos += dir;
+        // the next photo is matched against this one only if this one's line-up can be trusted
+        // (the rule that keeps a photo, and not a rough guess the fine-tune didn't confirm):
+        // otherwise one bumped or blurred photo would hand its error down the rest of the chain
+        if ((best >= 15 || r.ok || r.skipped) && (!h.rough || r.ok)) prev = cur;
+        pos += dir;
         report(++k / Math.max(1, steps));
       }
       mask.delete(); grays.forEach(g => g.delete()); feats.forEach(f => f.d.delete());
@@ -3253,7 +3316,10 @@
         // the photo and its mask through the same correction, sharing each band's maps
         const wsrc = unpark(cv, a.img), mf = new cv.Mat(); wmCur.convertTo(mf, cv.CV_32F);
         field.remap(cv, [
-          { src: wsrc, interp: cv.INTER_LANCZOS4, sink: (y0, m) => parkRows(a.img, y0, m) },
+          // bicubic, like the warp (the photo is resampled a second time here: Lanczos amplified the
+          // first pass's ringing, at about four times the work; bicubic measured as sharp or sharper
+          // against the truth on every synthetic scene, +0.05 dB on bark, dense and night)
+          { src: wsrc, interp: cv.INTER_CUBIC, sink: (y0, m) => parkRows(a.img, y0, m) },
           { src: mf, interp: cv.INTER_LINEAR, sink: (y0, mr) => {
             const mb = new cv.Mat(); cv.threshold(mr, mb, 0.5, 1, cv.THRESH_BINARY);
             const b8 = new cv.Mat(); mb.convertTo(b8, cv.CV_8U); mb.delete(); parkRows(a.wm, y0, b8); b8.delete();

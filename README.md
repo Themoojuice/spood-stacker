@@ -128,7 +128,7 @@ The synthetic scenes (`tests/make_synthetic.py`): `bark` (handheld lean-in with 
 
 `node tools/where.js engine.js <burst> <out>` stacks one burst and writes `where.png`: each used photo, lined up, lit where the stack took detail from it, with its share of the stack.
 
-`tests/app_check.py` drives the real app in headless Chromium at phone size (stack, EXIF, save).
+`tests/app_check.py` drives the real app in headless Chromium at phone size (stack, EXIF, save, then drags the close-up by fractions of a pixel as a touch screen does). `tests/restack_check.py` stacks three times in a row, straight after and after a rest, and checks each one gets the helpers.
 
 ## Laptop version (`desktop/`)
 `stacker.py` and `stack.bat` (Windows): drag a burst folder onto `stack.bat`. It works like the app: the clamp mask, coverage, the two-way flow check and multi-photo detail merging, and it leaves out photos whose subject moved (`--keep-all` uses every photo). It saves `<folder>_stacked.png` and a quality-95 `<folder>_stacked.jpg`, both with the reference photo's EXIF (date, GPS, camera) and colour profile. `--jpeg-quality 0` skips the JPEG; `--no-exif` leaves the metadata out.
