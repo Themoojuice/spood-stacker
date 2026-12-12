@@ -10,6 +10,7 @@ importScripts('cvload.js', 'exif.js', 'engine.js');
 const HELPERS = new URLSearchParams(self.location.search).has('helpers')            // a test can set the number
   ? Math.max(0, Math.min(8, +new URLSearchParams(self.location.search).get('helpers') || 0))
   : Math.min(4, Math.max(1, navigator.hardwareConcurrency || 4), (navigator.deviceMemory || 8) <= 4 ? 2 : 4);
+const HELPER_REST_MS = 12000;   // after a stack, fresh helpers start this much later (see the end of onmessage)
 class HelperPool {
   constructor(n) {
     this.workers = []; this.idle = []; this.queue = []; this.pending = new Map(); this.seq = 0; this.heaps = new Map();
@@ -62,8 +63,13 @@ class HelperPool {
     })));
   }
 }
-let pool = null;
-cvReady.then(() => { try { pool = HELPERS ? new HelperPool(HELPERS) : null; } catch (e) { pool = null; } });
+let pool = null, warmTimer = 0;
+/** start the helpers if they aren't running (or starting) */
+function warm() {
+  clearTimeout(warmTimer); warmTimer = 0;
+  if (!pool && HELPERS) { try { pool = new HelperPool(HELPERS); } catch (e) { pool = null; } }
+}
+cvReady.then(warm);
 
 cvReady.then(() => postMessage({ type: 'ready', simd: SIMD }));
 
@@ -222,6 +228,7 @@ self.onmessage = async ev => {
   // the page's "Clear temporary memory"
   if (ev.data && ev.data.type === 'mem') { postMessage({ type: 'mem', heap: cv.HEAP8.length }); return; }
   const { files, taken, opts } = ev.data;
+  if (!opts.noHelpers) warm();
   if (pool && !opts.noHelpers) await pool.ready;
   const wantHelpers = pool && pool.size > 0 && !opts.noHelpers;
   const maxHelpers = opts.maxHelpers === undefined ? Infinity : opts.maxHelpers;
@@ -293,7 +300,10 @@ self.onmessage = async ev => {
     if (helpers) await pool.all({ type: 'close' }).catch(() => {});
     if (store) await store.close();
     // fresh helpers for the next stack: a WebAssembly heap never shrinks, so this hands their
-    // memory back now (to the page, the rest of the phone) instead of holding it
-    if (pool) { pool.stop(); pool = new HelperPool(HELPERS); }
+    // memory back now (to the page, the rest of the phone) instead of holding it. The new ones
+    // start a little later, not while the JPEG is being made and the maths view ends its film
+    // (four OpenCV starts at once competed with both); a stack asked for before then starts them.
+    if (pool) { pool.stop(); pool = null; }
+    clearTimeout(warmTimer); warmTimer = setTimeout(warm, HELPER_REST_MS);
   }
 };
