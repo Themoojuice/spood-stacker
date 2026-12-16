@@ -197,7 +197,7 @@
     const byHelpers = pool && frames.every(f => f.file);
     const rres = await runTasks(cv, byHelpers ? pool : null, 'read', rjobs, (k, r, i) => {
       progress(at('read', k / n), 'Reading photos');
-      if (peek && r && r.thumb) { peek('photo', { i, n, W, H, thumb: r.thumb, focus: r.focusThumb, centreFocus: r.centreFocus, loupe: r.loupe || [], taken: frames[i].taken == null ? null : frames[i].taken }); r.thumb = r.focusThumb = r.loupe = null; }
+      if (peek && r && r.thumb) { peek('photo', { i, n, W, H, thumb: r.thumb, focus: r.focusThumb, focusLog: r.focusLog || null, centreFocus: r.centreFocus, taken: frames[i].taken == null ? null : frames[i].taken }); r.thumb = r.focusThumb = null; }
     }, () => {},
       async (a, i) => { if (!byHelpers && !a.file) { const f = frames[i]; a.data = f.read ? await f.read() : f.data; f.data = null; } });
     rres.forEach((r, i) => {
@@ -229,7 +229,7 @@
     const big = Math.max(W, H);
     if (repeating) say('repeating texture in view (a mesh?): lined up from features only');
     say(`focus order ${order.map(o => o + 1).join(' ')}, reference photo ${ref + 1}${refAsked ? ' (as asked)' : ''}`);
-    if (peek) peek('order', { order, ref, C: ordInfo.C || null, fiedler: ordInfo.fiedler || null, centreFocus: centreFocus.slice() });
+    if (peek) peek('order', { order, ref, C: ordInfo.C || null, fiedler: ordInfo.fiedler || null, centreFocus: centreFocus.slice(), alignEnd: at('align', 1) });
     progress(at('order', 1), 'Working out focus order');
     await tick();
 
@@ -2887,25 +2887,6 @@
     return { sz: Float32Array.from(sz), ang: Float32Array.from(ang),
       top: m ? { x: f.pts[2 * best] / cols, y: f.pts[2 * best + 1] / rows, sz: f.sz[best] / cols, ang: f.ang[best], fp: f.d.slice(best * f.dcols, (best + 1) * f.dcols) } : null };
   }
-  /** up to three 80 px crops of the full-size photo c3 where its thumbnail t is sharpest (a
-      squared-Laplacian peak, spaced apart), for the view's loupe */
-  function peekLoupe(cv, c3, t) {
-    const gy = new cv.Mat(); cv.cvtColor(t, gy, cv.COLOR_RGB2GRAY); const gf = f32(cv, gy); gy.delete();
-    const fm = focusMeasure(cv, gf, 1.5); gf.delete();
-    const F = Float32Array.from(fm.data32F), w = fm.cols, h = fm.rows; fm.delete();
-    const out = [], S = 80, sep = 0.18 * Math.max(w, h), edge = Math.ceil(S / 2 * w / c3.cols) + 2;
-    for (let k = 0; k < 3; k++) {
-      let bi = -1, bv = 0;
-      for (let y = edge; y < h - edge; y++) for (let x = edge; x < w - edge; x++) { const v = F[y * w + x]; if (v > bv && !out.some(o => Math.hypot(o.tx - x, o.ty - y) < sep)) { bv = v; bi = y * w + x; } }
-      if (bi < 0) break;
-      const tx = bi % w, ty = (bi / w) | 0, cx = Math.round((tx + 0.5) * c3.cols / w), cy = Math.round((ty + 0.5) * c3.rows / h);
-      const x0 = Math.max(0, Math.min(c3.cols - S, cx - S / 2)), y0 = Math.max(0, Math.min(c3.rows - S, cy - S / 2));
-      const roi = c3.roi(new cv.Rect(x0, y0, S, S)), c = roi.clone(); roi.delete();
-      out.push({ tx, ty, x: (x0 + S / 2) / c3.cols, y: (y0 + S / 2) / c3.rows, w: S / c3.cols, h: S / c3.rows, size: S, data: new Uint8Array(c.data) }); c.delete();
-    }
-    out.forEach(o => { delete o.tx; delete o.ty; });
-    return out;
-  }
   /** an 8-bit image (ch channels) shrunk by averaging to at most maxSide across */
   function peekThumb(u8, w, h, ch, maxSide) {
     const f = Math.max(1, Math.ceil(Math.max(w, h) / maxSide)), tw = Math.max(1, Math.floor(w / f)), th = Math.max(1, Math.floor(h / f));
@@ -2917,10 +2898,12 @@
     }
     return { w: tw, h: th, data: out };
   }
-  /** a focus map (squared Laplacian energy) on a log scale, 8-bit, stretched between its 2nd and 99.5th percentiles */
-  function peekLog8(F) {
+  /** a focus map (squared Laplacian energy) on a log scale, 8-bit, stretched between its 2nd and 99.5th
+      percentiles; those two (natural log) go in scale.lo / scale.hi when asked, so maps can be compared */
+  function peekLog8(F, scale) {
     const L = Float32Array.from(F, v => Math.log(v + 1e-7)), srt = L.slice().sort();
     const lo = srt[Math.floor(srt.length * 0.02)], hi = srt[Math.floor(srt.length * 0.995)] || lo + 1;
+    if (scale) { scale.lo = lo; scale.hi = hi; }
     return Uint8Array.from(L, v => Math.max(0, Math.min(255, Math.round(255 * (v - lo) / (hi - lo || 1)))));
   }
   /** rows y0..y1 of an RGB (ch 3) or RGBA (ch 4) image W wide, shrunk to outW across, as RGB */
@@ -3030,8 +3013,7 @@
       if (a.peek) {                                        // "watch the maths": a small colour copy
         const tw = Math.max(8, Math.round(W * Math.min(1, 256 / Math.max(W, H)))), th = Math.max(8, Math.round(H * tw / W));
         const t = new cv.Mat(); cv.resize(c3, t, new cv.Size(tw, th), 0, 0, cv.INTER_AREA);
-        res.thumb = { w: tw, h: th, data: new Uint8Array(t.data) };
-        res.loupe = peekLoupe(cv, c3, t); t.delete();
+        res.thumb = { w: tw, h: th, data: new Uint8Array(t.data) }; t.delete();
       }
       parkRows(a.dst, 0, c3); c3.delete();                 // the photo waits outside the WASM heap
       // sharpness in the centre (a float copy of just that part, with a margin so the blur sees
@@ -3048,7 +3030,7 @@
       const c = new cv.Mat(); cv.resize(sm, c, new cv.Size(cw, ch), 0, 0, cv.INTER_AREA); res.clamp = Float32Array.from(c.data32F); c.delete();
       if (a.peek && res.thumb) {                           // where it is sharp: the focus measure, shrunk
         const fm = focusMeasure(cv, sm, 2), ft = new cv.Mat(); cv.resize(fm, ft, new cv.Size(res.thumb.w, res.thumb.h), 0, 0, cv.INTER_AREA); fm.delete();
-        res.focusThumb = peekLog8(ft.data32F); ft.delete();
+        const sc = {}; res.focusThumb = peekLog8(ft.data32F, sc); res.focusLog = [sc.lo, sc.hi]; ft.delete();
       }
       const g8s = to8(cv, sm); sm.delete();
       res.gray = { data: new Uint8Array(g8s.data), rows: g8s.rows, cols: g8s.cols }; g8s.delete();

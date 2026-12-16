@@ -675,7 +675,7 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
 
   async function finish(out) {
     const secs = Math.round((performance.now() - t0) / 1000);
-    // the maths view ends the film on your stack (about 7 s, a tap skips it) while the JPEG is made
+    // the maths view ends the film on your stack (about 8 s, a tap skips it) while the JPEG is made
     const showing = maths && mathsOn && !document.hidden && !$('maths').hidden;
     const reveal = showing ? Promise.race([maths.finale({ secs }), new Promise(r => setTimeout(r, 9000))]) : null;
     if (reveal) { maths.start(); setProgress(1, 'Done'); $('eta').textContent = 'Your stack is ready: tap the picture to skip ahead.'; }

@@ -13,9 +13,9 @@
      progress, which is calibrated to time), so a short stack shows every scene briskly and a long
      one lingers. A scene never ends before the next one's data is in; when the engine runs ahead
      (or reaches the merge) the view catches up.
-     The focus-map scene is the exception: it tours every photo of the stack (the first with
-     the loupe, the rest their focus map alone) and stays up until the tour is done; the scenes
-     after it share what time is left.
+     The focus-map scene is the exception: it tours every photo of the stack, each photo's focus
+     map beside the running best of all the photos so far, ends on what no photo had sharp, and
+     stays up until that is done; the scenes after it share what time is left.
    - Continuity: each photo is one object ("sprite") that glides between scenes - filmstrip, focus
      line, match pair, deck, legend - under a camera that drifts and pushes in.
    - Touch: tap to hold the current scene (the stack carries on), swipe right to look back at an
@@ -96,18 +96,28 @@
     g.restore(); return cx - x;
   }
 
-  /** a full-resolution crop for the loupe: picture, brightness, and its Laplacian (4 neighbours
-      minus 4 x itself) worked out here on the real pixels, with a glow for where it is strong */
-  function loupeOf(o) {
-    const S = o.size, c = toCanvas(S, S, o.data, 3), grey = new Float32Array(S * S), lap = new Float32Array(S * S);
-    for (let i = 0; i < S * S; i++) grey[i] = 0.299 * o.data[3 * i] + 0.587 * o.data[3 * i + 1] + 0.114 * o.data[3 * i + 2];
-    for (let y = 1; y < S - 1; y++) for (let x = 1; x < S - 1; x++) { const i = y * S + x; lap[i] = grey[i - 1] + grey[i + 1] + grey[i - S] + grey[i + S] - 4 * grey[i]; }
-    const mags = Float32Array.from(lap, Math.abs).sort(), hi = mags[Math.floor(mags.length * 0.97)] || 1;
-    const glow = toCanvas(S, S, o.data, 3, (i, D, q) => { const v = clamp01(Math.abs(lap[i]) / hi), k = Math.round(v * 255) * 3; D[q] = MAGMA[k]; D[q + 1] = MAGMA[k + 1]; D[q + 2] = MAGMA[k + 2]; D[q + 3] = Math.round(255 * clamp01(v * 1.4)); });
-    let kRow = 38, best = -1;                          // the busiest 3 rows in the middle 20 x 20, for the kernel's walk
-    for (let y = 31; y <= 47; y++) { let sum = 0; for (let r = y; r < y + 2; r++) for (let x = 33; x < 47; x++) sum += Math.abs(lap[r * S + x]); if (sum > best) { best = sum; kRow = y; } }
-    return { x: o.x, y: o.y, w: o.w, h: o.h, size: S, canvas: c, grey, lap, glow, kRow };
+  const inv3 = m => {                                  // 3 x 3 inverse (row-major), or null
+    const [a, b, c, d, e, f, g2, h, i] = m, A = e * i - f * h, B = f * g2 - d * i, Cc = d * h - e * g2, det = a * A + b * B + c * Cc;
+    if (!det) return null;
+    return [A / det, (c * h - b * i) / det, (b * f - c * e) / det, B / det, (a * i - c * g2) / det, (c * d - a * f) / det, Cc / det, (b * g2 - a * h) / det, (a * e - b * d) / det];
+  };
+  /** a w x h map (ch values a pixel) resampled through Mi (output pixel -> source pixel), bilinear;
+      outside the source: NaN (floats) or nothing, with out.inside marking where there was source */
+  function warpMap(src, w, h, ch, Mi, floats) {
+    const out = floats ? new Float32Array(w * h * ch) : new Uint8ClampedArray(w * h * ch), inside = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const q = y * w + x, d = Mi[6] * x + Mi[7] * y + Mi[8], sx = (Mi[0] * x + Mi[1] * y + Mi[2]) / d, sy = (Mi[3] * x + Mi[4] * y + Mi[5]) / d;
+      if (!(sx >= 0 && sy >= 0 && sx <= w - 1 && sy <= h - 1)) { if (floats) for (let c = 0; c < ch; c++) out[q * ch + c] = NaN; continue; }
+      const x0 = Math.min(w - 2, sx | 0), y0 = Math.min(h - 2, sy | 0), fx = sx - x0, fy = sy - y0, o = (y0 * w + x0) * ch;
+      inside[q] = 1;
+      for (let c = 0; c < ch; c++) {
+        const v00 = src[o + c], v01 = src[o + ch + c], v10 = src[o + w * ch + c], v11 = src[o + w * ch + ch + c];
+        out[q * ch + c] = (v00 * (1 - fx) + v01 * fx) * (1 - fy) + (v10 * (1 - fx) + v11 * fx) * fy;
+      }
+    }
+    out.inside = inside; return out;
   }
+  const smooth = (a, b, x) => { const u = clamp01((x - a) / (b - a)); return u * u * (3 - 2 * u); };
   /** a binary fingerprint as a grid of bits (a byte per column, 8 rows), the first `upto` lit;
       `other` marks the bits that differ from another fingerprint */
   function drawBits(g, bytes, x, y, cell, upto = 1e9, other = null, flash = 0, color = 'rgba(79,194,185,.95)') {
@@ -147,8 +157,8 @@
       cap: 'Each photo is sharp in one thin slice of depth. Flicking through them in the order you took them shows that slice sweeping through the spider as you leaned in. The stacker\'s job is to keep each slice\'s sharp part.' },
     { id: 'read', stage: ['Reading photos'], nominal: 7500, weight: 1.1,
       title: 'Where is each photo sharp?',
-      eq: 'F = G<sub>σ</sub> ∗ (∇²I)²',
-      cap: 'The Laplacian ∇²I measures how sharply brightness bends from pixel to pixel: each pixel\'s four neighbours minus four times itself. The loupe shows your photo at full resolution, then single pixels, with that 3 × 3 sum sliding across them. Squared and smoothed, it glows wherever a photo is in focus. The curve is each photo\'s sharpness in the centre, in the order taken.' },
+      eq: 'F = G<sub>σ</sub> ∗ (∇²I)² &nbsp;·&nbsp; F<sub>best</sub> = max<sub>j ≤ k</sub> F<sub>j</sub>',
+      cap: 'The Laplacian ∇²I measures how sharply brightness bends from pixel to pixel: each pixel\'s four neighbours minus four times itself. Squared and smoothed, it glows wherever a photo is in focus. Left: one photo at a time, in the order taken. Right: the best any photo so far has done at each spot, which is the most the stack can have there; the cream flash is what the new photo added. Both are on one scale, so a soft photo looks soft. Once the photos are lined up, both are drawn in the reference photo\'s frame. The bars are how much new sharp area each photo added. At the end, what no photo had sharp is tinted magenta: no photo was focused there.' },
     { id: 'order', stage: ['Working out focus order'], nominal: 6500, weight: 0.9,
       title: 'Sorting the photos by depth of focus',
       eq: 'C<sub>ij</sub> = corr(log F<sub>i</sub>, log F<sub>j</sub>) &nbsp;·&nbsp; (D − C) v₂ = λ₂ v₂',
@@ -181,10 +191,10 @@
       title: 'Blending band by band (Laplacian pyramid)',
       eq: 'L<sub>k</sub> = G<sub>k</sub> − ↑G<sub>k+1</sub> &nbsp;·&nbsp; R = Σ<sub>k</sub> ↑(Σ<sub>i</sub> w<sub>i</sub><sup>k</sup> L<sub>i</sub><sup>k</sup>)',
       cap: 'Each photo is split into bands of detail, from broad shading to single hairs. Broad bands blend smoothly by the weights; the finest come only from photos nearly as sharp as the best at that spot, so noise averages out. The grid re-enacts that on three of your photos at preview size (brightness only); then the real merged rows land.' },
-    { id: 'reveal', stage: ['Done'], nominal: 7000, weight: 0,
+    { id: 'reveal', stage: ['Done'], nominal: 8000, weight: 0,
       title: 'Your stack',
       eq: S => S.sharp ? `sharp across ${Math.round(100 * S.sharp.stack)}% of the frame &nbsp;·&nbsp; best single photo ${Math.round(100 * S.sharp.bestShare)}%` : 'every spot from the photo sharpest there',
-      cap: 'Your best single photo, lined up, then the stack pulled across it, then a slow drift onto the stack\'s most detailed spot. Sharp means within a factor of ten of the frame\'s sharpest spots, on the focus maps the stacker chose photos by.' }
+      cap: 'Your best single photo, lined up, then the stack pulled across it, then a slow drift onto the stack\'s most detailed spot. For a moment, magenta marks detail that no photo the stack used had sharp (amber: only a photo left out had it), so you can see where another photo would have helped. Sharp means within a factor of ten of the frame\'s sharpest spots, on the focus maps the stacker chose photos by.' }
   ];
   const STAGE_RANK = ['Reading photos', 'Working out focus order', 'Lining up photos', 'Correcting movement', 'Choosing photos', 'Merging', 'Done'];
   const MERGE = SCENES.findIndex(s => s.id === 'merge'), REVEAL = SCENES.findIndex(s => s.id === 'reveal');
@@ -193,12 +203,15 @@
   function burstSpan(S) { const t = S.photos.filter(p => p && p.taken != null).map(p => p.taken); return t.length > 1 ? (Math.max(...t) - Math.min(...t)) / 1000 : null; }
   const eqOf = (sc, S) => typeof sc.eq === 'function' ? sc.eq(S) : sc.eq;
   const HUD_TOP = 72, HUD_BOTTOM = 34;                 // the glass strips over the picture
-  // The focus-map scene ('read') tours EVERY photo of the stack: the first gets the loupe as well
-  // (READ_FIRST ms), each one after it its focus map alone (the glow sweeps down, then holds), for
-  // READ_GLOW[0]..READ_GLOW[1] ms a photo depending on how long the stack still needs. The scene
-  // stays up until the tour is done, whatever that leaves for the scenes after it (they play
-  // short, or are skipped when the stack finishes first: the reveal never waits).
-  const READ_FIRST = 6200, READ_GLOW = [1500, 3200], READ_SHARE = 0.75;
+  // The focus-map scene ('read') tours EVERY photo of the stack, in the order taken: its focus map
+  // on the left, the running best of all the photos so far on the right, the glow sweeping down
+  // both. Each photo gets READ_GLOW[0]..READ_GLOW[1] ms depending on how long the stack still
+  // needs (the first at least READ_FIRST, to read the two panels). Then the finale (READ_FIN):
+  // what no photo had sharp. On a live stack the finale waits up to READ_WAIT for the line-up, so
+  // the gaps are drawn in one frame. The scene stays up until that is done, whatever it leaves
+  // for the scenes after it (they play short, or are skipped when the stack finishes first: the
+  // reveal never waits).
+  const READ_FIRST = 2600, READ_GLOW = [1500, 3200], READ_SHARE = 0.75, READ_FIN = [4600, 5600], READ_WAIT = 12000;
 
   // frame rate and pixel density (localStorage 'spood-maths-tune' = '{"fps":20,"dpr":1.5}' for tests)
   const TUNE = Object.assign({ fps: 30, idle: 12, dpr: 2 }, (() => { try { return JSON.parse(localStorage.getItem('spood-maths-tune') || '{}'); } catch (e) { return {}; } })());
@@ -224,21 +237,19 @@
     function peek(name, d) {
       if (!S) reset();
       if (name === 'photo') {
-        const t = d.thumb, f = d.focus;
+        const t = d.thumb, f = d.focus, lg = d.focusLog, N = t.w * t.h;
         const thumb = toCanvas(t.w, t.h, t.data, 3);
-        // the photo, darkened, with its focus measure glowing over it (magma: dark = soft, bright = sharp)
-        const heat = toCanvas(t.w, t.h, t.data, 3, (i, D, q) => {
-          const v = f ? f[i] / 255 : 0, a = clamp01((v - 0.28) / 0.6), k = Math.round(v * 255) * 3;
-          D[q] = D[q] * 0.32 * (1 - a) + MAGMA[k] * a; D[q + 1] = D[q + 1] * 0.32 * (1 - a) + MAGMA[k + 1] * a; D[q + 2] = D[q + 2] * 0.32 * (1 - a) + MAGMA[k + 2] * a;
-        });
+        // its focus measure as log energy (8-bit from the engine, with the range it spans), so every
+        // photo's map can go on one scale; an older engine sends no range: each map is then its own
+        const L = new Float32Array(N), lo = lg ? lg[0] : 0, hi = lg ? lg[1] : 1;
+        for (let k = 0; k < N; k++) L[k] = f ? lo + (hi - lo) * f[k] / 255 : 0;
         S.n = Math.max(S.n, d.n || 0);
-        S.photos[d.i] = { thumb, heat, w: t.w, h: t.h, W: d.W, H: d.H, cf: d.centreFocus, at: performance.now(), taken: d.taken,
-          loupe: (d.loupe || []).map(o => loupeOf(o)) };
+        S.photos[d.i] = { thumb, w: t.w, h: t.h, W: d.W, H: d.H, cf: d.centreFocus, at: performance.now(), taken: d.taken, L, rgb: t.data };
         S.lastPhoto = d.i; S.lastPhotoAt = performance.now();
       } else if (name === 'order') S.order = d;
       else if (name === 'features') S.feats = d;
       else if (name === 'match') S.matches.push(d);
-      else if (name === 'aligned') S.aligned = d;
+      else if (name === 'aligned') { S.aligned = d; S.alignedAt = performance.now(); }
       else if (name === 'flow') {
         const tr = d.trust;
         d.trustCanvas = tr ? toCanvas(tr.w, tr.h, tr.data, 1, (i, D, q) => { const v = tr.data[i] / 255; D[q] = 255; D[q + 1] = 60; D[q + 2] = 110; D[q + 3] = Math.round(clamp01((0.6 - v) / 0.6) * 170); }) : null;
@@ -286,22 +297,35 @@
       const el = (now - S.t0) / 1000;
       return S.p >= 0.02 && el > 1 ? Math.max(0, el / S.p - el) : null;
     }
-    /** the focus-map tour: ms for the first photo (loupe included, unless the stack is short), ms
-        for each photo after it, and for the whole tour. Worked out once each time the scene comes up. */
+    /** the focus-map tour: ms for the first photo, for each photo after it, for the tour and for
+        its finale. Worked out once each time the scene comes up. */
     function readPlan(now) {
       if (S.readPlan) return S.readPlan;
       const n = Math.max(1, S.n || S.photos.filter(Boolean).length), R = S.rep ? null : remaining(now);
       // most of the time the stack still needs goes to this scene, within 1.5-3.2 s a photo
       const glow = S.rep ? READ_GLOW[1] : R === null ? 2400 : clamp(READ_SHARE * R * 1000 / n, READ_GLOW[0], READ_GLOW[1]);
-      const first = S.rep || glow >= 2200 ? READ_FIRST : glow;     // a short stack: every photo's map, no loupe
-      return (S.readPlan = { n, glow, first, total: first + (n - 1) * glow + 300 });
+      const first = Math.max(glow, READ_FIRST), tour = first + (n - 1) * glow, fin = n > 1 ? READ_FIN[S.rep ? 1 : 0] : 300;
+      return (S.readPlan = { n, glow, first, tour, fin, total: tour + fin });
+    }
+    /** whether the tour's finale waits for the line-up: only when it's due within READ_WAIT, judged
+        from the engine's progress (calibrated to time) and where its line-up ends; decided once */
+    function readWaits(now = performance.now()) {
+      if (S.aligned || S.rep || (S.n || 0) < 2) return false;
+      if (S.readWaitOk == null && S.order && S.order.alignEnd && S.p > 0.01) {
+        const el = (now - S.t0) / 1000, due = Math.max(0, S.order.alignEnd - S.p) * el / S.p;
+        S.readWaitOk = due * 1000 <= READ_WAIT;
+      }
+      return S.readWaitOk == null ? !!(S.order && !S.order.alignEnd) && STAGE_RANK.indexOf(S.stage) >= 2 : S.readWaitOk;
     }
     /** how long scene k plays in a replay */
     const replayLength = (k, now) => SCENES[k].id === 'read' ? readPlan(now).total : SCENES[k].nominal;
     /** how long scene k should stay up, given e ms already spent on it */
     function planned(k, e, now) {
       const sc = SCENES[k], R = remaining(now);
-      if (sc.id === 'read') return readPlan(now).total;  // until every photo's focus map has been shown
+      if (sc.id === 'read') {                            // until every photo has been shown, and the finale played
+        const P = readPlan(now);
+        return S.readFinAt != null ? S.readFinAt + P.fin : P.total + (readWaits() ? READ_WAIT : 0);
+      }
       let D = sc.nominal;
       if (R !== null) {
         let W = 0; for (let j = k; j < SCENES.length; j++) W += SCENES[j].weight;
@@ -351,7 +375,7 @@
     function busy(ms, now = performance.now()) { S.busyUntil = Math.max(S.busyUntil, now + ms); }
     function show(k, now, scale = 1) {
       busy(2600 * scale, now);
-      S.scene = k; S.sceneAt = now; S.scale = scale; S.trail = null; S.particles = null; S.flowShown = -1;
+      S.scene = k; S.sceneAt = now; S.scale = scale; S.trail = null; S.particles = null; S.flowShown = -1; S.readFinAt = null;
       S.brisk = !S.full && scale < 0.75;                  // a short stack: the scene's close-ups are left out
       setText();
     }
@@ -409,7 +433,7 @@
         g.save(); g.globalAlpha = s.a;
         if (Math.abs(s.rot) > 0.002) { g.translate(s.x + s.w / 2, s.y + s.h / 2); g.rotate(s.rot); g.translate(-s.x - s.w / 2, -s.y - s.h / 2); }
         g.drawImage(p.thumb, s.x, s.y, s.w, s.h);
-        if (s.look > 0.01) { g.globalAlpha = s.a * s.look; g.drawImage(p.heat, s.x, s.y, s.w, s.h); }
+        if (s.look > 0.01) { const hc = ownHeat(i); if (hc) { g.globalAlpha = s.a * s.look; g.drawImage(hc, s.x, s.y, s.w, s.h); } }
         if (s.edge) { g.globalAlpha = s.a; g.strokeStyle = 'rgba(230,236,232,.55)'; g.strokeRect(s.x + 0.5, s.y + 0.5, s.w - 1, s.h - 1); }
         g.restore();
       }
@@ -470,7 +494,7 @@
 
     // ---------- a frame ----------
     /** the end of the film, once the stack is done: the reveal and the closing card. Resolves when
-        it has played (about 7 s) or the picture is tapped. */
+        it has played (about 8 s) or the picture is tapped. */
     /** the whole film again, every scene at its full length (no close-ups left out), from the
         previews kept since the stack, ending on the reveal. Resolves when the reveal has played. */
     function replay() {
@@ -608,104 +632,158 @@
 
       read: {
         layout(t, now) {
-          const A = area(), stripH = Math.min(46, A.h * 0.16), main = { x: A.x, y: A.y, w: A.w, h: A.h - stripH - 12 };
-          const arrived = S.photos.map((p, i) => p ? i : -1).filter(i => i >= 0);
-          if (!arrived.length) return;
-          // a tour of every photo, in the order taken (or the one tapped): the first with the loupe,
-          // then each photo's focus map alone, the glow sweeping down and holding
-          const P = readPlan(now), per = READ_FIRST, picked = S.pick >= 0 && now - S.pickAt < per;
-          const k = t < P.first ? 0 : 1 + Math.floor((t - P.first) / P.glow);   // chosen once per look, so a new arrival can't cut one short
-          if (k !== S.readCycle || S.readTour == null || !S.photos[S.readTour]) {
-            // photo k of the stack; one that hasn't been read yet waits its turn (the latest one stays up)
-            const want = k % Math.max(P.n, arrived.length);
-            S.readCycle = k; S.readTour = S.photos[want] ? want : arrived[arrived.length - 1];
+          const A = area(), T = tourData(); if (!T) return;
+          const stripH = Math.min(40, A.h * 0.12), minBars = Math.min(28, A.h * 0.085), labH = 15, gap = 8;
+          const main = { x: A.x, y: A.y, w: A.w, h: A.h - stripH - minBars - 18 };
+          // the two panels side by side, or one above the other: whichever shows them bigger. Each
+          // shows the part of the frame where anything has detail (the subject, sharp or not), as
+          // much of it as the panel's shape allows, so the panels aren't mostly empty background
+          const roi = tourROI(T), slotS = { w: (main.w - gap) / 2, h: main.h - labH }, slotT = { w: main.w, h: (main.h - gap) / 2 - labH };
+          const cS = cropTo(T, roi, slotS.w / slotS.h), cT = cropTo(T, roi, slotT.w / slotT.h), side = fit(cS.w, cS.h, slotS), stack = fit(cT.w, cT.h, slotT);
+          // what the panels leave goes to the bars (up to 96 px tall), the rest split above and below
+          const sideWins = side.w * side.h >= stack.w * stack.h * 0.97, ph = sideWins ? labH + side.h : 2 * (labH + stack.h) + gap;
+          const barsBase = A.y + A.h - stripH - 4, barsH = clamp(barsBase - main.y - ph - 30, minBars, 96), spare = Math.max(0, barsBase - barsH - 16 - main.y - ph), y0 = main.y + spare * 0.4;
+          let rL, rR, crop;
+          if (sideWins) {
+            const x0 = main.x + (main.w - 2 * side.w - gap) / 2;
+            rL = { x: x0, y: y0 + labH, w: side.w, h: side.h }; rR = { x: x0 + side.w + gap, y: y0 + labH, w: side.w, h: side.h }; crop = cS;
+          } else {
+            const x = main.x + (main.w - stack.w) / 2;
+            rL = { x, y: y0 + labH, w: stack.w, h: stack.h }; rR = { x, y: y0 + 2 * labH + stack.h + gap, w: stack.w, h: stack.h }; crop = cT;
           }
-          let cur = S.readTour;
-          if (picked) cur = S.pick;
-          const long = picked || (k === 0 && P.first >= READ_FIRST);       // this look has room for the loupe
-          S.readLong = long; S.readSweep = long ? 1300 : Math.min(1300, 0.45 * P.glow);
-          S.readLt = picked ? (now - S.pickAt) : t < P.first ? t : (t - P.first) % P.glow;
-          if (cur !== S.readCur) { S.readPrev = S.readCur; S.readCur = cur; S.readSwap = now; busy(Math.min(1900, (S.readSweep || 1300) + 450), now); }   // smooth for the cross-fade and the sweep; the hold needs no fast frames
-          S.readMain = main;
-          const slots = strip([...Array(Math.max(S.n, arrived.length)).keys()], A.y + A.h - stripH, stripH);
-          S.readSlots = slots;
-          for (const i of arrived) place(i, slots[i], { look: 1 });
-          S.camT = { z: 1.015 };
+          const slotB = { x: main.x, y: main.y + labH, w: main.w, h: main.h - labH }, cB = cropTo(T, roi, slotB.w / slotB.h), big = fit(cB.w, cB.h, slotB);
+          // where the tour is: look k shows the k-th photo taken (one not read yet waits its turn)
+          const P = readPlan(now), n = T.order.length;
+          if (t < P.tour) S.readWaitOk = null;              // judged when the tour ends
+          if (S.readFinAt == null && t >= P.tour && (!readWaits(now) || t >= P.tour + READ_WAIT || (S.alignedAt && now - S.alignedAt > 900)))
+            S.readFinAt = Math.max(P.tour, t - (S.alignedAt && !reduced ? Math.min(900, now - S.alignedAt) : 0));
+          const fin = S.readFinAt != null && t >= S.readFinAt, ft = fin ? t - S.readFinAt : 0;
+          let k = t < P.first ? 0 : Math.min(P.n - 1, 1 + Math.floor((t - P.first) / P.glow));
+          if (k >= n) k = n - 1;                           // the latest photo read stays up until the next arrives
+          const lt = fin || t >= P.tour ? 1e6 : t < P.first ? t : (t - P.first) % P.glow;
+          const picked = S.pick >= 0 && now - S.pickAt < 3200 && S.photos[S.pick];
+          const cur = picked ? S.pick : T.order[k];
+          S.readK = k; S.readLt = picked ? now - S.pickAt : lt; S.readPicked = !!picked;
+          S.readSweep = picked ? 1300 : Math.min(1300, 0.45 * P.glow);
+          if (cur !== S.readCur) { S.readPrev = S.readCur; S.readCur = cur; S.readSwap = now; busy(Math.min(2400, S.readSweep + 1300), now); }
+          if (fin && ft < 2600) busy(60, now);
+          // the finale: the running best takes the whole picture
+          const u = fin ? (reduced ? 1 : ease(ft / 800)) : 0, mixR = (a, b) => ({ x: lerp(a.x, b.x, u), y: lerp(a.y, b.y, u), w: lerp(a.w, b.w, u), h: lerp(a.h, b.h, u) });
+          S.readRL = rL; S.readRR = mixR(rR, big); S.readFin = fin ? ft : -1; S.readMain = main;
+          // the crop glides when it changes (a photo arrives, the line-up lands, the finale widens it)
+          const cw = fin ? { x: lerp(crop.x, cB.x, u), y: lerp(crop.y, cB.y, u), w: lerp(crop.w, cB.w, u), h: lerp(crop.h, cB.h, u) } : crop, Cr = S.readCrop;
+          if (!Cr || reduced) S.readCrop = Object.assign({ key: T.key }, cw);
+          else { const kk = 1 - Math.exp(-Math.max(16, now - (Cr.at || now)) / 300); for (const c of ['x', 'y', 'w', 'h']) Cr[c] = Math.abs(Cr[c] - cw[c]) < 0.05 ? cw[c] : lerp(Cr[c], cw[c], kk); Cr.key = T.key; }
+          S.readCrop.at = now;
+          // the filmstrip: the photos read so far in the order taken, then places for the ones to come
+          const todo = [...Array(Math.max(S.n, n)).keys()].filter(i => !T.order.includes(i)), slots = strip(T.order.concat(todo), A.y + A.h - stripH, stripH);
+          S.readSlots = slots; S.readBarsY = barsBase; S.readBarsH = lerp(barsH, minBars, u);
+          for (const i of T.order) place(i, slots[i], { look: 1, a: fin || T.order.indexOf(i) <= k || i === cur ? 1 : 0.4 });
+          S.camT = { z: 1, still: true };
         },
         draw(t, now) {
-          const cur = S.readCur;
-          if (cur == null) { const A = area(); label(g, 'reading the first photo…', A.x + A.w / 2, A.y + A.h / 2, { align: 'center', color: C.muted }); return; }
-          const p = S.photos[cur], r = fit(p.w, p.h, S.readMain), mix = reduced ? 1 : ease((now - (S.readSwap || 0)) / 450);
-          // the photo before it, fading out underneath
-          if (S.readPrev != null && S.photos[S.readPrev] && mix < 1) { const q = S.photos[S.readPrev], rq = fit(q.w, q.h, S.readMain); g.save(); g.globalAlpha *= 1 - mix; g.drawImage(q.heat, rq.x, rq.y, rq.w, rq.h); g.restore(); }
-          g.save(); g.globalAlpha *= mix; g.drawImage(p.thumb, r.x, r.y, r.w, r.h); g.restore();
-          // the focus glow sweeping down the photo on screen
-          const local = S.readLt;
-          const sweep = reduced ? 1 : ease((local - (S.readLong ? 250 : 120)) / (S.readSweep || 1300)), yy = r.y + r.h * sweep;
-          g.save(); g.globalAlpha *= 0.55 * mix; g.fillStyle = C.bg; g.fillRect(r.x, r.y, r.w, r.h); g.restore();
-          g.save(); g.globalAlpha *= mix; g.beginPath(); g.rect(r.x, r.y, r.w, r.h * sweep); g.clip(); g.drawImage(p.heat, r.x, r.y, r.w, r.h); g.restore();
-          if (sweep < 1) { g.save(); g.beginPath(); g.rect(r.x, r.y, r.w, r.h); g.clip(); const gr = g.createLinearGradient(0, yy - 14, 0, yy + 2); gr.addColorStop(0, 'rgba(254,196,136,0)'); gr.addColorStop(1, 'rgba(254,196,136,.85)'); g.fillStyle = gr; g.fillRect(r.x, yy - 14, r.w, 16); g.restore(); }
-          label(g, `photo ${cur + 1}`, r.x + 6, r.y + 16, { size: 11, bg: 'rgba(11,17,16,.7)' });
-          if (p.loupe && p.loupe.length && S.readLong) this.loupe(p, r, local, now); else S.loupeLive = false;
-          this.curve(cur);
+          const T = tourData(), cur = S.readCur, A = area();
+          if (!T || cur == null || !S.readRL) { label(g, 'reading the first photo…', A.x + A.w / 2, A.y + A.h / 2, { align: 'center', color: C.muted }); return; }
+          dropPrev(T, now);
+          const rL = S.readRL, rR = S.readRR, k = S.readK, lt = S.readLt, fin = S.readFin >= 0, ft = S.readFin, n = T.order.length, cr = S.readCrop;
+          const put = (c, r) => g.drawImage(c, cr.x, cr.y, cr.w, cr.h, r.x, r.y, r.w, r.h);
+          const sweep = reduced || lt > 1e5 ? 1 : ease((lt - 120) / (S.readSweep || 1300));
+          const mix = reduced ? 1 : ease((now - (S.readSwap || 0)) / 450);
+          const lined = T.al ? (reduced || !S.alignedAt ? 1 : ease((now - S.alignedAt) / 700)) : 1;   // the line-up just landed: cross-fade into it
+          const fadeL = fin ? 1 - (reduced ? 1 : ease(ft / 450)) : 1;
+          // ---- left: this photo's focus map, the glow sweeping down ----
+          if (fadeL > 0.01) {
+            g.save(); g.globalAlpha *= fadeL;
+            panelBack(rL);
+            if (S.readPrev != null && S.photos[S.readPrev] && mix < 1) { g.save(); g.globalAlpha *= 1 - mix; put(photoHeat(T, S.readPrev), rL); g.restore(); }
+            const ph = photoHeat(T, cur), plain = photoPlain(T, cur);
+            if (T.prev && lined < 1) { g.save(); g.globalAlpha *= (1 - lined) * mix; put(photoHeat(T.prev, cur), rL); g.restore(); }
+            g.save(); g.globalAlpha *= mix * lined;
+            put(plain, rL);
+            g.save(); g.beginPath(); g.rect(rL.x, rL.y, rL.w, rL.h * sweep); g.clip(); put(ph, rL); g.restore();
+            g.restore();
+            if (sweep < 1) sweepLine(rL, sweep);
+            label(g, S.readPicked ? `photo ${cur + 1} (tapped)` : `photo ${cur + 1}`, rL.x, rL.y - 4, { size: 10.5, color: C.ink, weight: 600 });
+            label(g, `${T.order.indexOf(cur) + 1} of ${Math.max(S.n, n)}`, rL.x + rL.w, rL.y - 4, { size: 9.5, align: 'right', color: C.muted });
+            g.restore();
+          }
+          // ---- right: the best any photo so far has done at each spot ----
+          const step = fin ? n - 1 : k, before = step > 0 ? cumHeat(T, step - 1) : null, after = cumHeat(T, step);
+          panelBack(rR);
+          if (T.prev && lined < 1) { g.save(); g.globalAlpha *= 1 - lined; put(cumHeat(T.prev, Math.min(step, T.prev.order.length - 1)), rR); g.restore(); }
+          g.save(); g.globalAlpha *= lined;
+          put(photoPlain(T, T.ref), rR);
+          if (before && sweep < 1 && !S.readPicked) put(before, rR);
+          const cs = S.readPicked ? 1 : sweep;
+          g.save(); g.beginPath(); g.rect(rR.x, rR.y, rR.w, rR.h * cs); g.clip(); put(after, rR);
+          // what this photo added flashes cream as the sweep passes, then settles into the glow
+          if (!fin && !S.readPicked && step > 0) {
+            const nc = newArea(T, step), bands = 10, yy = rR.y + rR.h * sweep;
+            for (let b = 0; b < bands; b++) {
+              const y0 = rR.y + rR.h * b / bands, y1 = rR.y + rR.h * (b + 1) / bands; if (y0 > yy) break;
+              const since = (yy - y1) / rR.h * (S.readSweep || 1300), a = reduced ? 0.6 : 0.95 * (1 - ease(since / 1400)) * (lt < 1e5 ? 1 - ease((lt - (S.readSweep || 1300) - 400) / 900) : 0);
+              if (a <= 0.01) continue;
+              g.save(); g.globalAlpha *= a; g.beginPath(); g.rect(rR.x, y0, rR.w, Math.min(y1, yy) - y0); g.clip(); put(nc, rR); g.restore();
+            }
+          }
+          g.restore();
+          // the finale: the running best gives way to the photo itself, lit where some photo was
+          // sharp and tinted where none was
+          if (fin && T.al) {                               // (not from photos that aren't lined up: it would mislead)
+            const c = coverage(T), a = reduced ? 1 : ease((ft - 900) / 900);
+            if (a > 0.01) { g.save(); g.globalAlpha *= a; put(c.canvas, rR); g.restore(); }
+          }
+          g.restore();
+          if (sweep < 1 && !fin) sweepLine(rR, sweep);
+          if (!fin || !T.al) {
+            label(g, fin ? 'best of all the photos' : 'best of all so far', rR.x, rR.y - 4, { size: 10.5, color: C.accent, weight: 600 });
+            const tag = T.al ? (lined < 1 || now - S.alignedAt < 2600 ? 'lined up ✓' : '') : 'rough: not lined up yet';
+            if (tag) label(g, tag, rR.x + 6, rR.y + rR.h - 8, { size: 9.5, color: T.al ? C.accent : C.muted, bg: 'rgba(11,17,16,.8)' });
+          } else {
+            const a = reduced ? 1 : ease((ft - 1300) / 600);
+            label(g, T.al ? 'lit: sharp in at least one photo' : 'lit: sharp in at least one photo (rough)', rR.x, rR.y - 4, { size: 10.5, color: C.accent, weight: 600, alpha: a });
+            label(g, 'magenta: detail no photo had sharp', rR.x + 6, rR.y + rR.h - 8, { size: 10, color: C.warn, weight: 600, alpha: a, bg: 'rgba(11,17,16,.8)' });
+          }
+          this.bars(T, k, fin, now);
           // the one on show is ringed in the filmstrip; empty places are the photos still to come
           g.save(); g.setTransform(dpr, 0, 0, dpr, 0, 0);
-          for (const [i, sl] of Object.entries(S.readSlots || {})) {
-            if (+i === cur || !S.photos[i]) { g.strokeStyle = +i === cur ? C.amber : C.grid; g.lineWidth = +i === cur ? 1.5 : 1; g.strokeRect(sl.x - 0.5, sl.y - 0.5, sl.w + 1, sl.h + 1); }
-          }
+          for (const [i, sl] of Object.entries(S.readSlots || {})) if (+i === cur && !fin || !S.photos[i]) { g.strokeStyle = +i === cur ? C.amber : C.grid; g.lineWidth = +i === cur ? 1.5 : 1; g.strokeRect(sl.x - 0.5, sl.y - 0.5, sl.w + 1, sl.h + 1); }
           g.restore();
-          if (!S.loupeLive) { const arrived = S.photos.filter(Boolean).length; live(`photo ${cur + 1} of ${Math.max(S.n, arrived)} · bright = in focus${arrived > 1 ? ' · tap a photo below to look' : ''}`); }
+          // the live line
+          const sh = T.share[cur];
+          if (fin) live(this.verdict(T));
+          else if (readWaits() && t >= readPlan(now).tour) live('lining the photos up, to show exactly what was missed…');
+          else if (T.order.indexOf(cur) === 0 && !S.readPicked) live(`photo ${cur + 1} · bright = in focus${n > 1 ? ' · tap a photo below to look' : ''}`);
+          else live(`photo ${cur + 1} ` + (sh < 0.03 ? 'adds almost nothing new' : `adds ${pc(sh)} of everything sharp`));
         },
-        /** the loupe: the photo at full resolution where it is sharpest, then single pixels with the
-            Laplacian's 3 x 3 sum sliding across them, leaving its glow behind */
-        loupe(p, r, lt, now) {
-          const L = p.loupe[0], open = reduced ? (lt > 1500 ? 1 : 0) : ease((lt - 1500) / 450) * (1 - ease((lt - 5700) / 400));
-          S.loupeLive = open > 0.05;
-          if (!reduced && ((lt > 1450 && lt < 2900) || (lt > 5650 && lt < 6150))) busy(60, now);   // smooth only while it opens, zooms and closes
-          if (open <= 0.01) return;
-          const sx = r.x + L.x * r.w, sy = r.y + L.y * r.h, spot = Math.max(5, L.w * r.w / 2);
-          const R0 = Math.min(74, r.w * 0.24), cx = clamp(sx + (sx < r.x + r.w / 2 ? 1 : -1) * R0 * 1.25, r.x + R0 + 4, r.x + r.w - R0 - 4), cy = clamp(sy - R0 * 0.55, r.y + R0 + 24, r.y + r.h - R0 - 4);
-          g.save(); g.globalAlpha *= open;
-          g.strokeStyle = C.amber; g.lineWidth = 1.2; g.strokeRect(sx - spot, sy - spot, 2 * spot, 2 * spot);
-          g.beginPath(); g.moveTo(sx, sy); g.lineTo(cx, cy); g.stroke();
-          // inside: the 80 px crop, then zooming to the middle 20 px, where each pixel is a square
-          const zoom = reduced ? (lt > 2600 ? 1 : 0) : ease((lt - 2100) / 700), srcS = lerp(L.size, 20, zoom), o = (L.size - srcS) / 2;
-          g.save(); g.beginPath(); g.arc(cx, cy, R0, 0, 6.283); g.clip();
-          g.imageSmoothingEnabled = zoom < 0.5;
-          g.drawImage(L.canvas, o, o, srcS, srcS, cx - R0, cy - R0, 2 * R0, 2 * R0);
-          // the kernel's walk: three rows across the middle, the glow left behind it
-          const kt = lt - 2900, px = 2 * R0 / srcS, RW = 14, steps = 2 * RW;
-          if (zoom > 0.98 && kt > 0) {
-            const k = Math.min(steps - 1, Math.floor(kt / 2600 * steps)), row = Math.floor(k / RW), col = k % RW;
-            const gx0 = Math.round(o) + 3, gy0 = L.kRow;
-            for (let j = 0; j <= k; j++) {
-              const rr = Math.floor(j / RW), cc = j % RW, gx = gx0 + cc, gy = gy0 + rr;
-              g.drawImage(L.glow, gx, gy, 1, 1, cx - R0 + (gx - o) * px, cy - R0 + (gy - o) * px, px, px);
-            }
-            const kx = gx0 + col, ky = gy0 + row, X = cx - R0 + (kx - o) * px, Y = cy - R0 + (ky - o) * px;
-            g.strokeStyle = C.ink; g.lineWidth = 1.2; g.strokeRect(X - px, Y - px, 3 * px, 3 * px);
-            g.strokeStyle = C.amber; g.strokeRect(X, Y, px, px);
-            const S2 = L.size, i = ky * S2 + kx, nb = L.grey[i - 1] + L.grey[i + 1] + L.grey[i - S2] + L.grey[i + S2];
-            live(`∇²I = ${Math.round(nb)} − 4×${Math.round(L.grey[i])} = ${Math.round(L.lap[i])}  (4 neighbours − 4 × middle)`);
-          }
-          g.restore();
-          g.strokeStyle = C.amber; g.lineWidth = 2; g.beginPath(); g.arc(cx, cy, R0, 0, 6.283); g.stroke(); g.lineWidth = 1;
-          if (zoom > 0.98) label(g, 'single pixels, full resolution', cx, cy + R0 + 12, { size: 9, align: 'center', bg: 'rgba(11,17,16,.75)', color: C.amber });
-          else label(g, 'full resolution', cx, cy + R0 + 12, { size: 9, align: 'center', bg: 'rgba(11,17,16,.75)', color: C.amber });
-          g.restore();
-        },
-        /** each photo's sharpness in the centre, in the order taken: the rise and fall of focus */
-        curve(cur) {
-          const ids = S.photos.map((p, i) => p ? i : -1).filter(i => i >= 0); if (ids.length < 3) return;
-          const m = S.readMain, w = Math.min(120, m.w * 0.34), h = 40, x = m.x + m.w - w - 4, y = m.y + 4;
-          const v = ids.map(i => Math.log(S.photos[i].cf + 1e-9)), lo = Math.min(...v), hi = Math.max(...v);
+        /** each photo's share of the sharp area (new sharp area it added, in the order taken), as a
+            bar over it in the filmstrip; the ones that added almost nothing are flagged at the end */
+        bars(T, k, fin, now) {
+          const top = S.readBarsY, H = S.readBarsH, mx = Math.max(1e-6, ...T.order.map(i => T.share[i] || 0)), A = area();
+          const left = new Set(((S.box && S.box.left) || (S.ghosts && S.ghosts.left) || []).map(l => l.i));
           g.save(); g.setTransform(dpr, 0, 0, dpr, 0, 0);
-          g.fillStyle = 'rgba(11,17,16,.72)'; roundRect(g, x - 6, y - 4, w + 12, h + 20, 6); g.fill();
-          const X = k => x + (ids.length > 1 ? k / (ids.length - 1) : 0.5) * w, Y = val => y + h - (hi > lo ? (val - lo) / (hi - lo) : 0.5) * (h - 6) - 3;
-          g.strokeStyle = C.accent; g.lineWidth = 1.3; g.beginPath(); v.forEach((val, k) => k ? g.lineTo(X(k), Y(val)) : g.moveTo(X(k), Y(val))); g.stroke(); g.lineWidth = 1;
-          const k = ids.indexOf(cur); if (k >= 0) { g.fillStyle = C.amber; g.beginPath(); g.arc(X(k), Y(v[k]), 3, 0, 6.283); g.fill(); }
-          label(g, 'centre sharpness', x, y + h + 11, { size: 8.5, color: C.muted });
+          g.strokeStyle = C.grid; g.beginPath(); g.moveTo(A.x, top + 0.5); g.lineTo(A.x + A.w, top + 0.5); g.stroke();
+          T.order.forEach((i, j) => {
+            const sl = S.readSlots[i]; if (!sl) return;
+            const shown = fin || j <= k, sh = T.share[i] || 0, h = Math.max(1.5, (H - 6) * sh / mx), x = sl.x + sl.w * 0.18, w = sl.w * 0.64;
+            if (!shown) { g.fillStyle = 'rgba(143,163,154,.18)'; g.fillRect(x, top - 1.5, w, 1.5); return; }
+            const grow = reduced || fin ? 1 : j < k ? 1 : ease((S.readLt - (S.readSweep || 1300) * 0.5) / 700);
+            const tiny = sh < 0.03, col = j === k && !fin ? C.amber : fin && tiny ? C.warn : C.accent;
+            g.fillStyle = col; g.globalAlpha = fin && !tiny ? 0.75 : 1; g.fillRect(x, top - h * grow, w, h * grow); g.globalAlpha = 1;
+            if (H > 44 && sl.w > 17 && grow > 0.6) label(g, String(Math.round(100 * sh)), sl.x + sl.w / 2, top - h * grow - 3, { size: 8.5, align: 'center', color: j === k && !fin ? C.amber : C.muted, alpha: grow });
+            if (fin && left.has(i)) label(g, '×', sl.x + sl.w / 2, top - h - 3, { size: 9, align: 'center', color: C.warn, weight: 700 });
+          });
+          label(g, H > 44 ? 'new sharp area each photo added (% of all)' : 'new sharp area each photo added', A.x + A.w, top - H - 6, { size: 8.5, align: 'right', color: C.muted, alpha: 0.85 });
           g.restore();
+          void now;
+        },
+        /** the end of the tour in words: which photos added little, how much was never sharp */
+        verdict(T) {
+          const tiny = T.order.filter(i => (T.share[i] || 0) < 0.03), n = T.order.length, c = coverage(T);
+          const nums = a => a.length <= 4 ? a.map(i => i + 1).join(', ') : `${a.length} photos`;
+          let s = tiny.length ? `${tiny.length === 1 ? 'photo' : 'photos'} ${nums(tiny)} added almost nothing new` : `every photo added something new`;
+          if (n > 1 && tiny.length === 0 && Math.max(...T.order.map(i => T.share[i] || 0)) > 0.6) s = `one photo did most of the work`;
+          void c; return s;
         }
       },
 
@@ -1519,18 +1597,33 @@
             g.save(); if (e < 1) { g.beginPath(); g.rect(r.x, r.y, edge - r.x, r.h); g.clip(); } at(P.fin); g.restore();
             if (e < 1) { const gr = g.createLinearGradient(edge - 14, 0, edge + 2, 0); gr.addColorStop(0, 'rgba(255,179,92,0)'); gr.addColorStop(1, 'rgba(255,179,92,.85)'); g.fillStyle = gr; g.fillRect(edge - 14, r.y, 16, r.h); }
           }
+          // then, for a moment, what no photo had sharp, laid over the stack (the tour's finale, now on the result)
+          const bx = S.box, GV = bx ? gapVeil() : null, hasVeil = !!(GV && GV.soft + GV.lost > 0.01), va = this.veilA(tt), V = hasVeil && va > 0.01 ? GV : null;
+          if (V) {
+            const T = tourData(), b = bx.box, fx = T.w / bx.W, fy = T.h / bx.H;
+            g.save(); g.globalAlpha *= va; g.drawImage(V.canvas, b.x * fx, b.y * fy, b.w * fx, b.h * fy, dx, dy, r.w * z, r.h * z); g.restore();
+          }
           g.restore();
-          const sh = S.sharp, pc = v => `${Math.round(100 * v)}%`;
-          if (hasBest && tt < 1400 + 1800) {
-            label(g, `your best single photo (photo ${P.bestI + 1})` + (sh ? ` · sharp across ${pc(sh.bestShare)}` : ''), r.x + 6, r.y + 16, { size: 10, bg: 'rgba(11,17,16,.75)', alpha: 1 - e });
+          const sh = S.sharp;
+          if (V) {
+            label(g, 'magenta: soft in every photo used', r.x + 6, r.y + 16, { size: 10, bg: 'rgba(11,17,16,.75)', color: C.warn, alpha: va, weight: 600 });
+            if (V.lost > 0.005) label(g, 'amber: sharp only in photos left out', r.x + 6, r.y + 34, { size: 10, bg: 'rgba(11,17,16,.75)', color: C.amber, alpha: va, weight: 600 });
+            live(V.lost > 0.005 ? 'amber: only a photo that was left out had it sharp' : 'magenta: no photo was sharp there');
+          } else if (hasBest && tt < 1400 + 1800) {
+            const bl = `your best single photo (photo ${P.bestI + 1})`, bs = sh ? ` · sharp across ${pc(sh.bestShare)}` : '';
+            g.font = `500 10px ${MONO}`;
+            label(g, g.measureText(bl + bs).width < r.w - 16 ? bl + bs : `best single photo (${P.bestI + 1})` + (sh ? ` · ${pc(sh.bestShare)} sharp` : ''), r.x + 6, r.y + 16, { size: 10, bg: 'rgba(11,17,16,.75)', alpha: 1 - e });
             if (e > 0.15) label(g, 'the stack' + (sh ? ` · ${pc(sh.stack)}` : ''), r.x + 6, r.y + 34, { size: 10, bg: 'rgba(11,17,16,.75)', color: C.accent, alpha: e });
             live(e > 0 ? 'pulling focus from your best photo into the stack' : 'your best single photo, lined up and cropped like the stack');
           } else live(sh ? `${(sh.stack / Math.max(1e-3, sh.bestShare)).toFixed(1)}× the sharp area of your best photo` : 'your stack');
-          this.card(tt);
+          this.card(tt, hasVeil);
         },
+        /** how strongly the gaps' veil shows at reveal time tt: after the stack is pulled across, for about 2 s */
+        veilA(tt) { return reduced ? (tt > 3300 && tt < 5300 ? 1 : 0) : ease((tt - 3300) / 450) * (1 - ease((tt - 4900) / 600)); },
         /** the closing card: what went into it, in numbers */
-        card(tt) {
-          const a = reduced ? (tt > 3400 && tt < 6200 ? 1 : 0) : ease((tt - 3400) / 500) * (1 - ease((tt - 5800) / 500)); if (a <= 0.01) return;
+        card(tt, afterVeil) {
+          const t0 = afterVeil ? 5200 : 3400, t1 = afterVeil ? 7400 : 5800;   // after the gaps' veil, when there is one
+          const a = reduced ? (tt > t0 && tt < t1 + 400 ? 1 : 0) : ease((tt - t0) / 500) * (1 - ease((tt - t1) / 500)); if (a <= 0.01) return;
           const A = area(), sh = S.sharp, used = S.box ? S.box.used.length : S.photos.filter(Boolean).length, n = S.n || used;
           const lm = S.matches.reduce((acc, m) => acc + (m.inliers || 0), 0), moved = S.flows.filter(f => f.accepted).length, secs = S.fin && S.fin.secs;
           const head = sh ? `${(sh.stack / Math.max(1e-3, sh.bestShare)).toFixed(1)}× the sharp area of your best photo` : 'your stack';
@@ -1563,6 +1656,169 @@
       return (S.winMasks[ph] = c);
     }
     const winShare = ph => winMask(ph).share;
+
+    // ---------- the focus-map tour's working ----------
+    const pc = v => `${Math.round(100 * v)}%`;
+    const MAG = [255, 93, 143], CREAM = [254, 226, 170];
+    /** every photo's focus map in the frame shown (the reference photo's once the line-up is known),
+        one scale for all of them, and each photo's share of the sharp area. Remade when a photo
+        arrives or the line-up lands (the rough version is kept a moment, for the cross-fade). The
+        pictures are made as they're needed. */
+    function tourData() {
+      const ids = S.photos.map((p, i) => p ? i : -1).filter(i => i >= 0); if (!ids.length) return null;
+      const al = S.aligned && S.aligned.Hs && S.photos[S.aligned.ref] ? S.aligned : null, key = ids.length + (al ? 'a' : 'r');
+      if (S.tour && S.tour.key === key) return S.tour;
+      const prev = S.tour && !S.tour.al && al ? S.tour : null;
+      if (prev) prev.prev = null;
+      const p0 = S.photos[ids[0]], w = p0.w, h = p0.h, N = w * h, sx = w / p0.W, sy = h / p0.H;
+      const order = ids.slice().sort((a, b) => (S.photos[a].taken != null && S.photos[b].taken != null ? S.photos[a].taken - S.photos[b].taken : 0) || a - b);
+      let ref = al ? al.ref : S.order && S.photos[S.order.ref] ? S.order.ref : order[Math.floor((order.length - 1) / 2)];
+      // reference preview -> photo i's preview: the inverse of Hs[i] (photo -> reference, full size), rescaled
+      const Mi = [], L = [];
+      for (const i of ids) {
+        const H3 = al && i !== al.ref ? al.Hs[i] : null;
+        Mi[i] = H3 ? inv3([H3[0], H3[1] * sx / sy, H3[2] * sx, H3[3] * sy / sx, H3[4], H3[5] * sy, H3[6] / sx, H3[7] / sy, H3[8]]) : null;
+        L[i] = Mi[i] ? warpMap(S.photos[i].L, w, h, 1, Mi[i], true) : S.photos[i].L;
+      }
+      // one scale for all: from the best any photo does at each spot, its top 0.5% the top of the
+      // glow and its 30th percentile the bottom (the frame's softest stretch stays dark)
+      const mx = new Float32Array(N).fill(-Infinity);
+      for (const i of ids) { const a = L[i]; for (let q = 0; q < N; q++) if (a[q] > mx[q]) mx[q] = a[q]; }
+      const vals = []; for (let q = 0; q < N; q += 3) if (mx[q] > -Infinity) vals.push(mx[q]);
+      vals.sort((a, b) => a - b);
+      const HI = vals.length ? vals[Math.floor((vals.length - 1) * 0.995)] : 1; let LO = vals.length ? vals[Math.floor((vals.length - 1) * 0.3)] : 0;
+      if (!(HI - LO > 1)) LO = HI - 1;
+      const glow = v => clamp01(((v - LO) / (HI - LO) - 0.28) / 0.6);
+      // each photo's share of the sharp area: how much it raised the running best's glow, in the order taken
+      const best = new Float32Array(N), share = []; let total = 0;
+      for (const i of order) { const a = L[i]; let s = 0; for (let q = 0; q < N; q++) { const v = a[q]; if (!(v > -Infinity)) continue; const gl = glow(v); if (gl > best[q]) { s += gl - best[q]; best[q] = gl; } } share[i] = s; total += s; }
+      for (const i of order) share[i] = total > 0 ? share[i] / total : 0;
+      // pictures are made as they're needed and only the last few kept (a 50-photo stack would
+      // otherwise hold a few hundred of them)
+      return (S.tour = { key, al: !!al, prev, ref, w, h, N, order, Mi, L, LO, HI, glow, share, rgb: new Map(), heat: new Map(), plain: new Map(), own: [], cum: new Map(), nw: new Map(), cov: null });
+    }
+    /** where anything has detail, sharp or not (plain background has none), in the tour's frame:
+        the middle 98% of it each way, with a margin */
+    function tourROI(T) {
+      if (T.roi) return T.roi;
+      const b = bestOf(T, T.order), xs = [], ys = [];
+      for (let y = 0; y < T.h; y += 2) for (let x = 0; x < T.w; x += 2) { const v = b[y * T.w + x]; if (v > -Infinity && (v - T.LO) / (T.HI - T.LO) > 0.12) { xs.push(x); ys.push(y); } }
+      if (xs.length < 30) return (T.roi = { x: 0, y: 0, w: T.w, h: T.h });
+      xs.sort((a, c) => a - c); ys.sort((a, c) => a - c);
+      const q = (a, f) => a[Math.floor((a.length - 1) * f)], mx = 0.07 * T.w, my = 0.07 * T.h;
+      const x0 = Math.max(0, q(xs, 0.01) - mx), x1 = Math.min(T.w, q(xs, 0.99) + mx), y0 = Math.max(0, q(ys, 0.01) - my), y1 = Math.min(T.h, q(ys, 0.99) + my);
+      return (T.roi = { x: x0, y: y0, w: Math.max(T.w * 0.3, x1 - x0), h: Math.max(T.h * 0.3, y1 - y0) });
+    }
+    /** the region shown in a panel of aspect asp: the ROI grown to that shape where the frame allows */
+    function cropTo(T, r, asp) {
+      let w = r.w, h = r.h;
+      if (w / h < asp) w = Math.min(T.w, h * asp); else h = Math.min(T.h, w / asp);
+      const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+      return { x: clamp(cx - w / 2, 0, T.w - w), y: clamp(cy - h / 2, 0, T.h - h), w, h };
+    }
+    /** a small cache: keeps the last few pictures made */
+    function keep(map, k, make) { if (map.has(k)) return map.get(k); const v = make(); map.set(k, v); if (map.size > 4) map.delete(map.keys().next().value); return v; }
+    /** the rough tour's pictures are let go once the cross-fade into the lined-up one is over */
+    function dropPrev(T, now) { if (T.prev && S.alignedAt && now - S.alignedAt > 1500) T.prev = null; }
+    /** photo i's preview in the tour's frame (RGB; .inside marks where the photo has pixels) */
+    function tourRGB(T, i) {
+      const p = S.photos[i];
+      if (!T.Mi[i]) { if (!p.rgb.inside) p.rgb.inside = new Uint8Array(T.N).fill(1); return p.rgb; }
+      return keep(T.rgb, i, () => warpMap(p.rgb, T.w, T.h, 3, T.Mi[i], false));
+    }
+    /** a picture of focus energy Lm over the photo rgb: the photo darkened, the glow over it (magma:
+        dark = soft, bright = sharp); transparent where there's no photo */
+    function heatPicture(T, Lm, rgb) {
+      const c = canvasOf(T.w, T.h), cg = c.getContext('2d'), im = cg.createImageData(T.w, T.h), D = im.data;
+      for (let q = 0, o = 0; q < T.N; q++, o += 4) {
+        const v = Lm[q]; if (!(v > -Infinity) || !rgb.inside[q]) continue;
+        const u = clamp01((v - T.LO) / (T.HI - T.LO)), a = clamp01((u - 0.28) / 0.6), m = Math.round(u * 255) * 3;
+        D[o] = rgb[3 * q] * 0.32 * (1 - a) + MAGMA[m] * a; D[o + 1] = rgb[3 * q + 1] * 0.32 * (1 - a) + MAGMA[m + 1] * a; D[o + 2] = rgb[3 * q + 2] * 0.32 * (1 - a) + MAGMA[m + 2] * a; D[o + 3] = 255;
+      }
+      cg.putImageData(im, 0, 0); return c;
+    }
+    const photoHeat = (T, i) => keep(T.heat, i, () => heatPicture(T, T.L[i], tourRGB(T, i)));
+    /** photo i, dimmed, where the glow hasn't swept yet */
+    function photoPlain(T, i) { return keep(T.plain, i, () => plainPicture(T, i)); }
+    function plainPicture(T, i) {
+      const rgb = tourRGB(T, i), c = canvasOf(T.w, T.h), cg = c.getContext('2d'), im = cg.createImageData(T.w, T.h), D = im.data;
+      for (let q = 0, o = 0; q < T.N; q++, o += 4) if (rgb.inside[q]) { D[o] = rgb[3 * q] * 0.45; D[o + 1] = rgb[3 * q + 1] * 0.45; D[o + 2] = rgb[3 * q + 2] * 0.45; D[o + 3] = 255; }
+      cg.putImageData(im, 0, 0); return c;
+    }
+    /** photo i's own focus map (its own frame) on the tour's scale, for the filmstrip */
+    function ownHeat(i) {
+      const T = tourData(); if (!T || !S.photos[i]) return null;
+      if (T.own[i]) return T.own[i];
+      const p = S.photos[i]; if (!p.rgb.inside) p.rgb.inside = new Uint8Array(T.N).fill(1);
+      const big = heatPicture(T, p.L, p.rgb), f = Math.min(1, 96 / Math.max(T.w, T.h)), c = canvasOf(Math.max(1, Math.round(T.w * f)), Math.max(1, Math.round(T.h * f)));   // drawn small: kept small
+      c.getContext('2d').drawImage(big, 0, 0, c.width, c.height);
+      return (T.own[i] = c);
+    }
+    /** the running best after the first step+1 photos taken: the most focus energy any of them has at each spot */
+    function bestOf(T, ids) {
+      const b = new Float32Array(T.N).fill(-Infinity);
+      for (const i of ids) { const a = T.L[i]; for (let q = 0; q < T.N; q++) if (a[q] > b[q]) b[q] = a[q]; }
+      return b;
+    }
+    const cumHeat = (T, step) => keep(T.cum, step, () => heatPicture(T, bestOf(T, T.order.slice(0, step + 1)), tourRGB(T, T.ref)));
+    /** what photo order[step] added to the running best: cream where it raised the glow */
+    function newArea(T, step) {
+      return keep(T.nw, step, () => {
+        const b = bestOf(T, T.order.slice(0, step)), a = T.L[T.order[step]], c = canvasOf(T.w, T.h), cg = c.getContext('2d'), im = cg.createImageData(T.w, T.h), D = im.data;
+        for (let q = 0, o = 0; q < T.N; q++, o += 4) {
+          if (!(a[q] > -Infinity)) continue;
+          const d = T.glow(a[q]) - (b[q] > -Infinity ? T.glow(b[q]) : 0); if (d <= 0.1) continue;
+          D[o] = CREAM[0]; D[o + 1] = CREAM[1]; D[o + 2] = CREAM[2]; D[o + 3] = Math.round(235 * clamp01((d - 0.1) / 0.35));
+        }
+        cg.putImageData(im, 0, 0); return c;
+      });
+    }
+    /** the reference photo, lit where photos `ids` were sharp and tinted magenta (hatched) where none
+        was; amber where only photos `also` (and none of ids) were. Returns the picture and the share
+        of the frame tinted (soft) and amber (lost) */
+    function litMap(T, ids, also, alpha) {
+      // glow and detail maps, softened a little so the verdict comes in patches, not speckle
+      const soft2 = (b, f) => boxBlur(Float32Array.from(b, v => v > -Infinity ? f(v) : 0), T.w, T.h, 2);
+      const bU = bestOf(T, ids), gU = soft2(bU, T.glow), dU = soft2(bU, v => clamp01((v - T.LO) / (T.HI - T.LO))), gA = also ? soft2(bestOf(T, also), T.glow) : null, rgb = tourRGB(T, T.ref);
+      const c = canvasOf(T.w, T.h), cg = c.getContext('2d'), im = cg.createImageData(T.w, T.h), D = im.data;
+      // near what did get sharp: holes in the subject and its soft ends, rather than the far background
+      const litM = Float32Array.from(gU, v => smooth(0.05, 0.3, v)), R = Math.max(3, Math.round(0.07 * Math.max(T.w, T.h))), env = boxBlur(litM, T.w, T.h, R);
+      let soft = 0, lost = 0, all = 0;
+      for (let y = 0; y < T.h; y++) for (let x = 0; x < T.w; x++) {
+        const q = y * T.w + x, o = 4 * q; if (!rgb.inside[q]) continue; all++;
+        const m = smooth(0.05, 0.3, gU[q]), ma = gA ? smooth(0.05, 0.3, gA[q]) : 0;
+        // how much detail there was, sharp or not (plain background has none): the tint is strong
+        // where something was there but no photo had it sharp, faint over plain background
+        const det = smooth(0.04, 0.3, dU[q]) * smooth(0.03, 0.2, env[q]);
+        const hatch = ((x + y) >> 2) & 1, r = rgb[3 * q], gg = rgb[3 * q + 1], b = rgb[3 * q + 2];
+        if (ma - m > 0.5) { lost++; D[o] = 255; D[o + 1] = 179; D[o + 2] = 92; D[o + 3] = alpha ? (hatch ? 190 : 110) : 255; if (!alpha) { D[o] = lerp(r * 0.4, 255, 0.55); D[o + 1] = lerp(gg * 0.4, 179, 0.55); D[o + 2] = lerp(b * 0.4, 92, 0.55); } continue; }
+        if (m < 0.5 && det > 0.5) soft++;
+        const k = (1 - m) * det * (hatch ? 0.5 : 0.16);
+        if (alpha) { D[o] = MAG[0]; D[o + 1] = MAG[1]; D[o + 2] = MAG[2]; D[o + 3] = Math.round(255 * k * 0.85); continue; }
+        const lit = 0.3 + 0.7 * m, grey = (0.3 * r + 0.59 * gg + 0.11 * b) * (1 - m);   // soft: dimmed and greyed
+        D[o] = lerp(r * m * lit + grey * lit, MAG[0], k); D[o + 1] = lerp(gg * m * lit + grey * lit, MAG[1], k); D[o + 2] = lerp(b * m * lit + grey * lit, MAG[2], k); D[o + 3] = 255;
+      }
+      cg.putImageData(im, 0, 0);
+      return { canvas: c, soft: soft / Math.max(1, all), lost: lost / Math.max(1, all) };
+    }
+    /** the tour's finale: lit where some photo was sharp, magenta where none was */
+    const coverage = T => T.cov || (T.cov = litMap(T, T.order, null, false));
+    /** the reveal's veil, in the stack's frame: magenta where every photo the stack used was soft,
+        amber where only photos left out were sharp (null until the photos are lined up) */
+    function gapVeil() {
+      const T = tourData(); if (!T || !T.al) return null;
+      if (T.veil) return T.veil;
+      const used = (S.box && S.box.used ? S.box.used.map(u => u - 1) : S.winners ? S.winners.used : T.order).filter(i => S.photos[i]);
+      const rest = T.order.filter(i => !used.includes(i));
+      return (T.veil = litMap(T, used.length ? used : T.order, rest.length ? rest : null, true));
+    }
+    function panelBack(r) { g.fillStyle = 'rgba(230,236,232,.035)'; g.fillRect(r.x, r.y, r.w, r.h); g.strokeStyle = C.grid; g.lineWidth = 1; g.strokeRect(r.x - 0.5, r.y - 0.5, r.w + 1, r.h + 1); }
+    /** the leading edge of the glow sweeping down a panel */
+    function sweepLine(r, k) {
+      const yy = r.y + r.h * k; g.save(); g.beginPath(); g.rect(r.x, r.y, r.w, r.h); g.clip();
+      const gr = g.createLinearGradient(0, yy - 14, 0, yy + 2); gr.addColorStop(0, 'rgba(254,196,136,0)'); gr.addColorStop(1, 'rgba(254,196,136,.85)');
+      g.fillStyle = gr; g.fillRect(r.x, yy - 14, r.w, 16); g.restore();
+    }
 
     /** a Laplacian pyramid of a photo's thumbnail: detail bands L0 (finest) .. and the coarse rest */
     const pdown = a => { const w = a.w >> 1, h = a.h >> 1, d = new Float32Array(w * h); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const q = 2 * y * a.w + 2 * x; d[y * w + x] = (a.d[q] + a.d[q + 1] + a.d[q + a.w] + a.d[q + a.w + 1]) / 4; } return { w, h, d }; };
