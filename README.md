@@ -67,8 +67,23 @@ While it stacks, the app animates what the engine is actually doing, from the en
 
 The previews are small and read-only: the stack is identical with them on or off. On the 2-core test machine, with software drawing, the view costs about 3–7% of the stack's time (it draws at 30 frames a second only while something moves, 12 otherwise; between frames it asks the browser for nothing, and while the picture is scrolled out of sight it keeps time without drawing).
 
+### How you did, and your records
+Every finished stack is scored against the others you've stacked on this phone, under the result (**How you did**) and in one line on the maths view's closing card. Five records are kept:
+- **Focus gain**: the stack's sharp area over your best single photo's (the closing card's "1.2× the sharp area of your best photo"). It grows when each photo is sharp where the others aren't, and stays near 1× when one photo did all the work.
+- **Sharp coverage**: how much of the frame the stack has sharp. A bigger subject in frame and more of it in focus both raise it.
+- **Best single photo**: the same, for your sharpest photo on its own.
+- **Photos used**: photos that each added sharp detail the others lacked (the stacker leaves the rest out).
+- **Landmarks matched**: the features the photos were lined up by.
+
+For each, the panel shows this stack's number and rank (*2nd of 14*) beside the record and the day it was set, with **new** or **equal** where it beat or matched one, and one line on how it did: a new record, your *n*th best, or the focus gain against your usual (the median). **All your records** (also **Your records** at the foot of the start screen) lists every record with a small picture of the stack that holds it, the number of stacks, photos and days you've stacked, and your longest run of days in a row.
+- Sharp means within a factor of ten of the frame's sharpest spots (the closing card's measure, `sharpArea` in `engine.js`, now worked out for every stack, maths view or not), so it is measured against each stack's own best: a soft burst can still score.
+- Backlit eggs keep records of their own (a frame full of lit eggs would out-score any spider); the other modes share one set.
+- A burst counts once: stacking the same photos again (in another mode, say) keeps its best number in each category. A burst is known by its photos' names and sizes.
+- A record is beaten only by more than the screen shows (1.62× doesn't beat 1.62×); on a tie the first stack to get there keeps it.
+- They're kept in the browser's storage for the app (`records.js`; about 200 bytes a burst, plus a 160 px picture of each record holder), which **Clear temporary memory** leaves alone. Clearing the app's site data in Chrome, or uninstalling it, forgets them. **Start the records afresh** (under the records) forgets them on purpose. Records start from this version: earlier stacks weren't kept.
+
 ### Clear temporary memory
-At the foot of the start and result screens. Hands back everything a stack leaves behind: the stacking engine and its helpers (their memory only grows while they run, so they're closed and started afresh), any scratch file left by a stack that was cut off, photos still waiting from the share sheet, the picture on screen and the maths view's previews, and the record of stacks cut short (so it's back to all cores). A version on screen that isn't saved yet (say, after changing the sharpening) is saved first. Kept: your settings and the app itself, so it still works offline. The page then starts afresh and says what was cleared.
+At the foot of the start and result screens. Hands back everything a stack leaves behind: the stacking engine and its helpers (their memory only grows while they run, so they're closed and started afresh), any scratch file left by a stack that was cut off, photos still waiting from the share sheet, the picture on screen and the maths view's previews, and the record of stacks cut short (so it's back to all cores). A version on screen that isn't saved yet (say, after changing the sharpening) is saved first. Kept: your settings, your records and the app itself, so it still works offline. The page then starts afresh and says what was cleared.
 
 ### Switching apps while it stacks (experimental)
 Android closes a browser page that's been off screen for a while. Two things may keep a stack going:
@@ -128,7 +143,7 @@ The synthetic scenes (`tests/make_synthetic.py`): `bark` (handheld lean-in with 
 
 `node tools/where.js engine.js <burst> <out>` stacks one burst and writes `where.png`: each used photo, lined up, lit where the stack took detail from it, with its share of the stack.
 
-`tests/app_check.py` drives the real app in headless Chromium at phone size (stack, EXIF, save, then drags the close-up by fractions of a pixel as a touch screen does). `tests/restack_check.py` stacks three times in a row, straight after and after a rest, and checks each one gets the helpers.
+`tests/app_check.py` drives the real app in headless Chromium at phone size (stack, EXIF, save, then drags the close-up by fractions of a pixel as a touch screen does). `tests/restack_check.py` stacks three times in a row, straight after and after a rest, and checks each one gets the helpers. `node tests/records_check.js` checks the records' bookkeeping (no browser), and `tests/records_app_check.py` drives the records through the real app: a first stack, a record, the same burst again in wet mode, an egg stack, the records view, Clear temporary memory and starting afresh.
 
 ## Laptop version (`desktop/`)
 `stacker.py` and `stack.bat` (Windows): drag a burst folder onto `stack.bat`. It works like the app: the clamp mask, coverage, the two-way flow check and multi-photo detail merging, and it leaves out photos whose subject moved (`--keep-all` uses every photo). It saves `<folder>_stacked.png` and a quality-95 `<folder>_stacked.jpg`, both with the reference photo's EXIF (date, GPS, camera) and colour profile. `--jpeg-quality 0` skips the JPEG; `--no-exif` leaves the metadata out.

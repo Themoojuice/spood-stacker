@@ -409,6 +409,7 @@
       trust[cur] = parkData(r.trust, hh, hw, cv.CV_8U, 1);   // 8-bit, parked
       r.trust = null;
     });
+    const movedN = fres.filter(r => r && r.accepted).length;   // for the scorecard (out.stats)
     fres.length = 0;                                      // (results were kept to the end of the stack)
     trust[ref] = park(cv, new cv.Mat(hh, hw, cv.CV_8U, new cv.Scalar(255)));
     if (opts.onDebug) opts.onDebug('flowed', { ref, width: W, height: H, grays: wg.map(g => g ? Float32Array.from(pdata(g), v => v / 255) : null), trust: trust.map(t => t ? Float32Array.from(pdata(t), v => v / 255) : null), hw, hh });
@@ -483,8 +484,9 @@
     let idx = [...Array(n).keys()].filter(i => keep[i]);
     // (d) photos that add no sharp detail the others don't already have
     if (peek) peek('winners', peekWinners(idx, sres, n, keep, why, order, W, H, qs));
-    const sharp = peek ? sharpArea(idx, sres) : null;
-    if (sharp) peek('sharp', sharp);
+    // the sharp area, always: the app keeps each stack's scorecard (out.stats) for its records
+    const sharp = sharpArea(idx, sres);
+    if (sharp && peek) peek('sharp', sharp);
     const share = winnerShare(idx.map(i => sres[i].wf));
     sres.length = 0;
     if (idx.length > 2) idx.forEach((i, k) => {
@@ -571,6 +573,16 @@
     }
     unparkAll(warped); unparkAll(wmask); unparkAll(wg);
     trash.forEach(m => free(m));
+    // the scorecard: the numbers the maths view's closing card shows, made whether or not it's on
+    // (the app keeps them for its records). sharp: the share of the frame within a factor of ten
+    // of its sharpest spots, for the stack and its best single photo (sharpArea); landmarks: the
+    // matched features every photo was lined up by (as the closing card counts them).
+    out.stats = {
+      n, used: idx.length, ref: ref + 1,
+      sharp: sharp ? { stack: sharp.stack, best: sharp.bestShare, bestPhoto: sharp.best + 1 } : null,
+      landmarks: inl.reduce((a, v, i) => a + (i !== ref && v < 9999 ? v : 0), 0),
+      moved: movedN, width: out.width, height: out.height
+    };
     progress(1, 'Done');
     say(`result ${out.width}×${out.height}`);
     return out;
