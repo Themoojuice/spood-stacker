@@ -54,19 +54,22 @@
   const STRIP_JS_MIB = 512;                               // the merge's own (JS) buffers for one strip, at most
   /** Each stage's share of the run time, from measured costs (seconds per photo on a slow
       2-core machine with the SIMD build; mp = megapixels): at(stage, fraction done) -> 0..1. */
-  function progressPlan(n, W, H, stripRows, pool) {
+  /** m: the photos expected to go on past the plan (the line-up's fine-tune and everything after it) */
+  function progressPlan(n, W, H, stripRows, pool, m = n) {
     const mp = W * H / 1e6, strips = stripRows ? stripRows / Math.max(1, stripRows - STRIP_CTX) : 1;
     // with helpers, a step that runs k at a time takes about 1 / (1 + 0.65 (k - 1)) as long
     const k = name => pool ? Math.max(1, Math.min(pool.size, (pool.limits && pool.limits[name]) || pool.size)) : 1;
     const cores = pool && pool.cores ? pool.cores : Infinity;     // more helpers than cores don't add speed
     const par = (name, tasks) => 1 + 0.65 * (Math.min(k(name), tasks, cores) - 1);
-    const alignPar = pool ? 1 / (0.2 / par('features', n) + 0.8 / Math.min(1.6, par('chain', 2))) : 1;
+    // the line-up: features, then the chain of matches with the fine-tune's half-size stage, for
+    // every photo; then the fine-tune's last stage (tune), only for the photos the plan keeps, side by side
+    const alignPar = pool ? 1 / (0.22 / par('features', n) + 0.78 / Math.min(1.6, par('chain', 2))) : 1;
     const cost = [
-      ['read', n * 0.03 * mp], ['order', n * 0.05], ['align', (n - 1) * 1.3 / alignPar],
-      ['warp', (n - 1) * 0.07 * mp / par('warp', n)], ['prep', n * 0.012 * mp], ['flow', (n - 1) * (0.55 + 0.13 * mp) / par('flow', n)],
-      ['select', n * (0.25 + 0.036 * mp) / par('select', n)],
-      ['lines', n * 0.5 + 0.004 * mp * n],
-      ['merge', n * 0.165 * mp * strips / par('strip', stripRows ? Math.ceil(H / Math.max(1, stripRows - STRIP_CTX)) : 1)]];
+      ['read', n * 0.03 * mp], ['order', n * 0.05], ['align', (n - 1) * 0.72 / alignPar], ['tune', (m - 1) * 0.58 / par('tune', m)],
+      ['warp', (m - 1) * 0.07 * mp / par('warp', m)], ['prep', m * 0.012 * mp], ['flow', (m - 1) * (0.55 + 0.13 * mp) / par('flow', m)],
+      ['select', m * (0.25 + 0.036 * mp) / par('select', m)],
+      ['lines', m * 0.5 + 0.004 * mp * m],
+      ['merge', m * 0.165 * mp * strips / par('strip', stripRows ? Math.ceil(H / Math.max(1, stripRows - STRIP_CTX)) : 1)]];
     const total = cost.reduce((a, c) => a + c[1], 0), span = {};
     let acc = 0;
     for (const [k, c] of cost) { span[k] = [acc / total, (acc + c) / total]; acc += c; }
@@ -184,7 +187,10 @@
     const pre = Math.min(1, 1600 / Math.max(W, H));
     // the progress bar moves by each stage's share of the time it takes, so it (and the time
     // left the app shows) runs evenly
-    let at = progressPlan(n, W, H, opts.stripRows && H > opts.stripRows ? opts.stripRows : 0, opts.pool && opts.pool.size > 0 && STORE.shareable ? opts.pool : null);
+    // until the plan has chosen, the bar expects it to keep about 6 + 15% of the photos (9 of 25,
+    // 7 of 10, as on the test bursts); afterwards it follows the photos really kept
+    const keepGuess = !opts.noPlan && n > 2 ? Math.min(n, Math.round(6 + 0.15 * n)) : n;
+    let at = progressPlan(n, W, H, opts.stripRows && H > opts.stripRows ? opts.stripRows : 0, opts.pool && opts.pool.size > 0 && STORE.shareable ? opts.pool : null, keepGuess);
     const cy0 = Math.floor(H * .3), cy1 = Math.floor(H * .7), cx0 = Math.floor(W * .3), cx1 = Math.floor(W * .7);
     const rgb = [], gray = [], centreFocus = new Array(n), repeatS = new Array(n);
     // small float copies for the focus order (512 x 384) and the clamp test (~200 px), made from
@@ -247,12 +253,24 @@
     if (peek) peek('features', { pts: fts.map((f, i) => peekPoints(f.pts, gd[i].cols, gd[i].rows, 400)), counts: fts.map(f => f.n),
       kp: fts.map((f, i) => peekKeys(f, gd[i].cols, gd[i].rows, 400)) });
     for (const f of fts) { delete f.sz; delete f.ang; delete f.resp; }
-    const chainArgs = [-1, 1].map(dir => ({ dir, order, ref, refPos, grays: gd, feats: fts, mask: maskP, repeating, big, pre, peek: !!peek }));
+    // The fine-tune (eccRefine) is most of the line-up's time. Wherever the matched features can be
+    // trusted, only its half-size stage runs in the chain (the plan's maps need no more, and the plan
+    // then picks what it picked with the whole fine-tune); its working-size stage waits for the plan
+    // and runs only for the photos kept, side by side. On dense25 (9 of 25 kept) 86 s -> 72 s.
+    // opts.noDefer: the old order (every photo fine-tuned in the chain). opts.deferAll: no fine-tune
+    // at all before the plan (59 s there, but the plan's picks then shift on near ties: -0.25 to
+    // +0.36 dB against the synthetic truth)
+    const defer = opts.noDefer ? false : opts.deferAll ? 'all' : 'half';
+    const chainArgs = [-1, 1].map(dir => ({ dir, order, ref, refPos, grays: gd, feats: fts, mask: maskP, repeating, big, pre, peek: !!peek, defer }));
     const lens = [refPos, n - 1 - refPos], part = [0, 0];
     const cres = await each('chain', chainArgs, () => {}, (c, f) => { part[c] = f * lens[c]; progress(at('align', 0.2 + 0.8 * (part[0] + part[1]) / Math.max(1, n - 1)), 'Lining up photos'); });
     const Hs = new Array(n); Hs[ref] = eye3();
     const inl = new Array(n).fill(9999), eccOk = new Array(n).fill(true), rough = new Array(n).fill(false);
-    for (const r of cres) { for (const [i, h, nI, ok, rg] of r.done) { Hs[i] = h; inl[i] = nI; eccOk[i] = ok; rough[i] = !!rg; } r.logs.forEach(say); }
+    const pairsOf = new Array(n).fill(null), later = new Array(n).fill(false);    // matched features (reference coordinates); fine-tune still to do
+    const halfDone = new Array(n).fill(false);                                     // its half-size stage done in the chain (eccHalf)
+    for (const r of cres) { for (const [i, h, nI, ok, rg, pr, lt, hf] of r.done) { Hs[i] = h; inl[i] = nI; eccOk[i] = ok; rough[i] = !!rg; pairsOf[i] = pr || null; later[i] = !!lt; halfDone[i] = !!hf; } r.logs.forEach(say); }
+    const ref0 = ref;                     // the chain's reference: every line-up so far is onto it
+    let rebaseTo = -1;                    // the plan's new reference, if it moves it (re-based after the fine-tune)
     if (peek) for (const r of cres) for (const m of r.peeks || []) peek('match', Object.assign({ W, H }, m));
     fts.length = 0;
 
@@ -270,9 +288,13 @@
       P.length = 0;
       if (opts.onDebug) opts.onDebug('plan', { ref0: ref, ref: ch.ref, score: ch.score.slice(), A: ch.A.map(r => Array.from(r)), use: ch.use.slice(), left: ch.left.slice(), gains: ch.gains.slice(), kept: ch.kept });
       if (ch.ref >= 0 && ch.ref !== ref && !refAsked) {
-        // every line-up re-based on the new reference (each was fine-tuned against the old one)
-        const Hi = inv3(Hs[ch.ref]);
-        for (let i = 0; i < n; i++) Hs[i] = i === ch.ref ? eye3() : mul3(Hi, Hs[i]);
+        // every line-up re-based on the new reference (each was fine-tuned against the old one);
+        // with the fine-tune waiting for the plan, that happens once it is done (3a'')
+        if (defer) rebaseTo = ch.ref;
+        else {
+          const Hi = inv3(Hs[ch.ref]);
+          for (let i = 0; i < n; i++) Hs[i] = i === ch.ref ? eye3() : mul3(Hi, Hs[i]);
+        }
         inl[ref] = inl[ch.ref]; inl[ch.ref] = 9999; eccOk[ref] = eccOk[ch.ref]; eccOk[ch.ref] = true; rough[ref] = rough[ch.ref]; rough[ch.ref] = false;
         say(`reference photo ${ch.ref + 1}: it and the photos that agree with it keep the most sharp detail (${Math.round(ch.score[ch.ref] * 100)}% against ${Math.round(ch.score[ref] * 100)}% with photo ${ref + 1}, the sharpest in the centre)`);
         ref = ch.ref;
@@ -280,6 +302,38 @@
       for (const l of ch.left) { keep[l.i] = false; why[l.i] = l.why; }
       if (ch.left.length) say(`plan: using ${ch.use.length} of ${cand.length} photos (${ch.use.map(i => i + 1).join(' ')}), chosen before the full-size work`);
     }
+    { // the bar from here on follows the photos still in play (it carries on from where it is)
+      const nLive = keep.filter(Boolean).length;
+      if (nLive !== keepGuess) {
+        const done = at('align', 1), at2 = progressPlan(nLive, W, H, opts.stripRows && H > opts.stripRows ? opts.stripRows : 0, pool), base = at2('align', 1);
+        at = (k, f) => k === 'read' || k === 'order' || k === 'align' ? (k === 'align' ? done : at2(k, f)) : done + (1 - done) * (at2(k, f) - base) / Math.max(1e-9, 1 - base);
+      }
+    }
+    // ---------- 3a''. the fine-tune, for the photos still in play only (side by side) ----------
+    // (against the chain's reference, as the chain would have, then re-based if the plan moved the
+    // reference: the same line-ups as fine-tuning every photo in the chain, for the kept ones)
+    if (defer) {
+      const jobs = [];
+      for (let i = 0; i < n; i++) if (i !== ref0 && later[i] && (keep[i] || i === rebaseTo)) jobs.push(i);
+      if (jobs.length) {
+        const rs = await each('tune', jobs.map(i => ({ g: gd[i], gr: gd[ref0], Hm: Hs[i], mask: maskP, pairs: pairsOf[i], repeating, big, pre, skipHalf: halfDone[i] })),
+          k => progress(at('tune', k / jobs.length), 'Lining up photos'));
+        const tuned = [];
+        jobs.forEach((i, k) => {
+          const r = rs[k];
+          Hs[i] = r.H; later[i] = false;
+          if (i === rebaseTo) eccOk[ref0] = r.ok || r.skipped; else eccOk[i] = r.ok || r.skipped;   // (swapped with the reference, as in the plan)
+          if (!r.skipped) say(`photo ${i + 1}: fine-tune ${r.ok ? 'ok' : 'skipped'}`);   // (skipped by design with a repeating pattern: no line, as in the chain)
+          tuned.push({ cur: i, Hmat: r.H.slice(), ecc: r.skipped ? 'skipped' : r.ok ? 'ok' : 'failed', rho: r.ok && r.rho != null ? r.rho : null });
+        });
+        if (peek) peek('tuned', { list: tuned });
+      }
+      if (rebaseTo >= 0) {
+        const Hi = inv3(Hs[rebaseTo]);
+        for (let i = 0; i < n; i++) Hs[i] = i === rebaseTo ? eye3() : mul3(Hi, Hs[i]);
+      }
+    }
+    pairsOf.length = 0;
     // ---------- 3a'. the rehearsal: with two photos in play, the base photo is chosen by trying both (see "the rehearsal") ----------
     if (!refAsked && !opts.noRehearse) {
       const inPlay = [...Array(n).keys()].filter(i => keep[i]);
@@ -323,11 +377,6 @@
     // photos left out so far are done with: their parked copies are freed now
     const live = [...Array(n).keys()].filter(i => keep[i]);
     for (let i = 0; i < n; i++) if (!keep[i]) { STORE.drop(rgb[i].h); rgb[i] = null; }
-    if (live.length < n) {
-      // the bar from here on follows the photos still in play (it carries on from where it is)
-      const done = at('align', 1), at2 = progressPlan(live.length, W, H, opts.stripRows && H > opts.stripRows ? opts.stripRows : 0, pool), base = at2('align', 1);
-      at = (k, f) => k === 'read' || k === 'order' || k === 'align' ? (k === 'align' ? done : at2(k, f)) : done + (1 - done) * (at2(k, f) - base) / Math.max(1e-9, 1 - base);
-    }
     // gaps in time from the reference's moment (which needn't be the largest burst): which
     // photos count as "taken at another moment" from here on (patch refusal, the reasons given)
     const apart = moment.from(ref);
@@ -1389,7 +1438,7 @@
       whichever cells are nearest and shears the background while the subject's
       features stay put, and two photos fine-tuned that way end up a fraction of a
       cell apart; there the features' line-up is kept and the flow does the rest. */
-  function eccRefine(cv, srcG, dstG, H, mask, pairs, repeating, rough, big, pre) {
+  function eccRefine(cv, srcG, dstG, H, mask, pairs, repeating, rough, big, pre, skipHalf = false) {
     if (repeating) return { H, ok: false, skipped: true };
     // srcG/dstG are the <= 1600 px greys (scale `pre`); big is the full working size
     if (rough) {
@@ -1401,7 +1450,8 @@
     }
     // half size first (a quarter of the work per step, most of the steps), then a few
     // steps at the working size; each stops once the change is under 1e-5
-    const half = eccStage(cv, srcG, dstG, H, mask, Math.min(0.25, 550 / big), 2, 100, pre);
+    // (skipHalf: H already came out of the half-size stage, eccHalf, before the plan)
+    const half = skipHalf ? null : eccStage(cv, srcG, dstG, H, mask, Math.min(0.25, 550 / big), 2, 100, pre);
     const Hn = eccStage(cv, srcG, dstG, half || H, mask, Math.min(0.5, 1100 / big), 2, 25, pre);
     if (!Hn) return { H, ok: false };
     const e0 = pairs ? pairError(H, pairs) : 0, e1 = pairs ? pairError(Hn, pairs) : 0;
@@ -1447,6 +1497,13 @@
     return best;
   }
 
+  /** eccRefine's first stage alone (half size), kept only if it still agrees with the matched features */
+  function eccHalf(cv, srcG, dstG, H, mask, pairs, big, pre) {
+    const half = eccStage(cv, srcG, dstG, H, mask, Math.min(0.25, 550 / big), 2, 100, pre);
+    if (!half) return null;
+    const e0 = pairs ? pairError(H, pairs) : 0, e1 = pairs ? pairError(half, pairs) : 0;
+    return e1 < Math.max(4, 0.004 * big, 2 * e0) ? half : null;
+  }
   function eccStage(cv, srcG, dstG, H, mask, scale, sigma, iters = 100, pre = 1) {
     // shrink first, then gradients at that size (blur scaled to match): same result, a
     // fraction of the work. The greys arrive at scale `pre` already.
@@ -3195,16 +3252,27 @@
           const d = homography(cv, gray(cur), gray(ref), mask, mask, feats, cur, ref, pre);
           if (d.inliers > 1.5 * h.inliers || (h.rough && !d.rough && d.inliers >= 20)) { Hm = d.H; best = d.inliers; pairs = { src: d.src || [], dst: d.dst || [] }; h = d; against = ref; }
         }
-        const r = eccRefine(cv, gray(cur), gray(ref), Hm, mask, pairs, repeating, h.rough, big, pre);
+        // fine-tuned now only where the plan needs it settled (a rough fit, few matches); otherwise
+        // after the plan, and only if the photo is kept (stackFrames, 3a'')
+        const wait = a.defer && !h.rough && best >= 15 && !repeating;
+        let r;
+        if (!wait) r = eccRefine(cv, gray(cur), gray(ref), Hm, mask, pairs, repeating, h.rough, big, pre);
+        else {
+          // the plan's line-up: the fine-tune's first, half-size stage only (about half its time; plenty
+          // for the plan's 640 px maps, and the chain carries on from it); opts.deferAll: features only
+          const Hh = a.defer === 'half' ? eccHalf(cv, gray(cur), gray(ref), Hm, mask, pairs, big, pre) : null;
+          r = { H: Hh || Hm, ok: true, later: true, half: !!Hh };
+        }
         if (a.peek) {
           const pick = (A, B, k) => { const m = A.length / 2, st = Math.max(1, Math.ceil(m / k)), o = [[], []]; for (let j = 0; j < m; j += st) { o[0].push(A[2 * j], A[2 * j + 1]); o[1].push(B[2 * j], B[2 * j + 1]); } return o; };
           const [isrc, idst] = pick(h.src || [], h.dst || [], 160), [osrc, odst] = pick(h.osrc || [], h.odst || [], 60);
-          peeks.push({ cur, against, inliers: best, cand: h.cand || best, rough: !!h.rough, isrc, idst, osrc, odst, Hfeat: Hm.slice(), Hmat: r.H.slice(), ecc: r.skipped ? 'skipped' : r.ok ? 'ok' : 'failed', rho: r.ok && r.rho != null ? r.rho : null,
+          peeks.push({ cur, against, inliers: best, cand: h.cand || best, rough: !!h.rough, isrc, idst, osrc, odst, Hfeat: Hm.slice(), Hmat: r.H.slice(), ecc: r.later ? 'later' : r.skipped ? 'skipped' : r.ok ? 'ok' : 'failed', rho: r.ok && r.rho != null ? r.rho : null,
             fp: h.fp || null, thr: h.thr || 3 });
         }
         if (h.rough && r.ok) logs.push(`photo ${cur + 1}: framed well apart from the others; lined up by its overall shape first`);
-        Hs.set(cur, r.H); done.push([cur, r.H, best, r.ok || !!r.skipped, !!h.rough]);
-        logs.push(`photo ${cur + 1}: ${best} matches${r.skipped ? '' : `, fine-tune ${r.ok ? 'ok' : 'skipped'}`}`);
+        Hs.set(cur, r.H);
+        done.push([cur, r.H, best, r.ok || !!r.skipped, !!h.rough, a.defer ? { src: Float64Array.from(pairs.src), dst: Float64Array.from(pairs.dst) } : null, !!r.later, !!r.half]);
+        logs.push(`photo ${cur + 1}: ${best} matches${r.skipped || r.later ? '' : `, fine-tune ${r.ok ? 'ok' : 'skipped'}`}`);
         // the next photo is matched against this one only if this one's line-up can be trusted
         // (the rule that keeps a photo, and not a rough guess the fine-tune didn't confirm):
         // otherwise one bumped or blurred photo would hand its error down the rest of the chain
@@ -3214,6 +3282,14 @@
       }
       mask.delete(); grays.forEach(g => g.delete()); feats.forEach(f => f.d.delete());
       return { done, logs, peeks };
+    },
+    /** a photo's line-up fine-tuned against the chain's reference (eccRefine), from the chain's line-up
+        (skipHalf: that already came out of the half-size stage) */
+    tune(cv, a) {
+      const mask = unpark(cv, a.mask), g = cv.matFromArray(a.g.rows, a.g.cols, cv.CV_8U, a.g.data), gr = cv.matFromArray(a.gr.rows, a.gr.cols, cv.CV_8U, a.gr.data);
+      const r = eccRefine(cv, g, gr, a.Hm, mask, a.pairs, a.repeating, false, a.big, a.pre, !!a.skipHalf);
+      mask.delete(); g.delete(); gr.delete();
+      return { H: Array.from(r.H), ok: !!r.ok, skipped: !!r.skipped, rho: r.rho == null ? null : r.rho };
     },
     /** one lined-up photo's whiteness (the lowest of R, G, B) and grey, shrunk to aw x ah (8-bit),
         for the glare and lighting checks (opts.tame); read a band of rows at a time */
