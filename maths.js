@@ -249,6 +249,9 @@
       } else if (name === 'order') S.order = d;
       else if (name === 'features') S.feats = d;
       else if (name === 'match') S.matches.push(d);
+      else if (name === 'tuned') {                       // the fine-tune, done after the plan for the photos it kept
+        for (const t of d.list) { const m = S.matches.find(x => x.cur === t.cur); if (m) Object.assign(m, { Hmat: t.Hmat, ecc: t.ecc, rho: t.rho }); }
+      }
       else if (name === 'aligned') { S.aligned = d; S.alignedAt = performance.now(); }
       else if (name === 'flow') {
         const tr = d.trust;
@@ -987,7 +990,7 @@
           const Hm = m.Hmat || m.H, rows = [0, 1, 2].map(rw => [0, 1, 2].map(c => { const v = Hm[rw * 3 + c]; return (Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 1 ? v.toFixed(2) : v.toFixed(4)).padStart(8); }).join(' '));
           const show = reduced ? 1 : ease((lt - 2000) / 800), by = S.matchBy;
           g.save(); g.globalAlpha *= judge;
-          label(g, `${fmt(m.inliers)} of ${fmt(m.cand)} pairs agree` + (m.rough ? ' · framed far apart: rough fit first' : ` · fine-tune ${m.ecc}`), A.x + A.w / 2, by, { size: 10, align: 'center', color: m.rough ? C.amber : C.accent });
+          label(g, `${fmt(m.inliers)} of ${fmt(m.cand)} pairs agree` + (m.rough ? ' · framed far apart: rough fit first' : m.ecc === 'later' ? ' · fine-tuned later, if kept' : ` · fine-tune ${m.ecc}`), A.x + A.w / 2, by, { size: 10, align: 'center', color: m.rough ? C.amber : C.accent });
           g.globalAlpha = g.globalAlpha / Math.max(judge, 1e-3) * show;
           const mx = A.x + A.w / 2 - 105;
           label(g, 'H =', mx, by + 30, { size: 11, color: C.amber });
