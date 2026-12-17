@@ -132,6 +132,36 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
 .chooser .mode span { position: relative; }
 .chooser .when { color: var(--muted); font-size: .9rem; margin: 12px 0 0; min-height: 1.3em; }
 .chooser .row { display: flex; justify-content: flex-end; margin-top: 8px; }
+
+/* how you did, and your records on this phone (records.js) */
+.howdid { display: flex; flex-direction: column; gap: 10px; border: 1px solid var(--line); border-radius: 14px; padding: 14px; }
+.hd-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.hd-top h2 { font: 700 1.1rem/1.25 var(--font-display); margin: 0; }
+.hd-top .tag { align-self: center; }
+.hd-head { margin: 0; font-weight: 700; }
+.hd-head.new, .hd-head.first { color: var(--accent); }
+.hd-t { width: 100%; border-collapse: collapse; font-size: .9rem; }
+.hd-t th, .hd-t td { text-align: left; vertical-align: top; padding: 7px 8px 7px 0; border-top: 1px solid var(--line); }
+.hd-t thead th { border-top: 0; font: 500 .7rem/1.2 var(--font-mono); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); padding-bottom: 2px; }
+.hd-t tbody th { font-weight: 400; width: 40%; }
+.hd-t td { font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hd-t small { display: block; font: .76rem/1.35 var(--font-body); color: var(--muted); white-space: normal; }
+.hd-t tr.new td:first-of-type { color: var(--accent); font-weight: 500; }
+.hd-badge { font: 700 .6rem/1 var(--font-mono); text-transform: uppercase; letter-spacing: .06em; background: var(--accent); color: var(--accent-ink); border-radius: 99px; padding: 3px 6px; margin-left: 6px; vertical-align: 2px; }
+.hd-badge.eq { background: var(--accent-soft); color: var(--accent); }
+.hd-tally { margin: 0; font-size: .88rem; color: var(--muted); }
+.howdid .work-links { justify-content: flex-start; }
+.rec-kinds { display: flex; gap: 8px; flex-wrap: wrap; }
+.rec-kind { padding: 8px 13px; border-radius: 99px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); font-size: .9rem; }
+.rec-kind[aria-pressed=true] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.rec-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.rec-list li { display: flex; gap: 12px; align-items: center; padding: 9px 0; border-top: 1px solid var(--line); }
+.rec-list li:first-child { border-top: 0; }
+.rec-list img, .rec-ph { width: 52px; height: 52px; border-radius: 9px; object-fit: cover; flex: none; background: var(--line); display: block; }
+.rec-list div { display: grid; grid-template-columns: 1fr auto; column-gap: 10px; flex: 1; min-width: 0; }
+.rec-v { font-family: var(--font-mono); color: var(--accent); font-variant-numeric: tabular-nums; font-weight: 500; }
+.rec-list small { grid-column: 1 / -1; color: var(--muted); font-size: .8rem; }
+.hd-reset { color: var(--muted); font-size: .85rem; }
 </style>
 </head>
 <body>
@@ -208,6 +238,7 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
       <a id="openFull" target="_blank" rel="noopener"><img id="result" alt="Your stacked image"></a>
       <figcaption id="resultInfo"></figcaption>
     </figure>
+    <section class="howdid" id="howDid" hidden aria-live="polite"></section>
     <div id="mathsDock"></div>
     <div class="row work-links" id="mathsAfter" hidden>
       <button class="linkbtn" id="replayMaths" type="button">Replay the maths</button>
@@ -234,8 +265,11 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
     <p class="meta" id="silkBox" hidden>Strands of silk across it? <button class="linkbtn" id="silkAgain" type="button">Stack again in silk mode</button></p>
   </section>
 
+  <section id="records" class="panel" hidden></section>
+
   <p class="engine" id="engine">Stacking engine: loading…</p>
   <p class="engine" id="coresNote" hidden><span id="coresWhy"></span><button class="linkbtn" id="coresReset" type="button">Use all cores</button></p>
+  <p class="engine" id="recordsRow"><button class="linkbtn" id="recordsBtn" type="button">Your records</button></p>
   <p class="engine" id="clearRow"><button class="linkbtn" id="clearMem" type="button">Clear temporary memory</button></p>
   <p class="engine" id="clearedNote" role="status" hidden></p>
 </main>
@@ -261,6 +295,7 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
 <script src="sharpen.js"></script>
 <script src="maths.js"></script>
 <script src="keepalive.js"></script>
+<script src="records.js"></script>
 
 <script>
 (() => {
@@ -399,7 +434,7 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
     $('count').textContent = files.length === 1 ? '1 photo — add at least one more' : `${files.length} photos`;
     S.chosen.hidden = files.length === 0; refreshGo();
   }
-  function refreshGo() { $('go').disabled = busy || files.length < 2 || !ready; $('clearRow').hidden = busy; }
+  function refreshGo() { $('go').disabled = busy || files.length < 2 || !ready; $('clearRow').hidden = $('recordsRow').hidden = busy; }
   function showPickError(m) {
     let p = $('pickErr'); if (!p) { p = document.createElement('p'); p.id = 'pickErr'; p.className = 'err'; S.pick.appendChild(p); }
     p.textContent = m; setTimeout(() => { p.textContent = ''; }, 7000);
@@ -508,6 +543,7 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
     busy = true; refreshGo(); $('clearedNote').hidden = true; result = null; basePixels = null; refPhoto = 0; plan = null; lastSide = 0; lastHelpers = 0;
     $('metaNote').hidden = true; $('sizeNote').hidden = true;
     S.pick.hidden = true; S.chosen.hidden = true; S.done.hidden = true; S.work.hidden = false; $('install').hidden = true;
+    $('records').hidden = true; $('howDid').hidden = true;
     if (!retrySide) $('log').textContent = ''; $('eta').textContent = 'Keep this screen open. Nothing leaves your phone.';
     { const tag = SUBJECT_TAG[subject()]; $('modeNote').textContent = tag ? `Stacking in ${tag}` : ''; $('modeNote').hidden = !tag; $('stopBtn').hidden = false; }
     if (maths) maths.reset(files.length);
@@ -675,9 +711,11 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
 
   async function finish(out) {
     const secs = Math.round((performance.now() - t0) / 1000);
+    // how it did against your other stacks: scored and kept at once (so leaving during the reveal loses nothing)
+    const scored = scoreStack(out.stats);
     // the maths view ends the film on your stack (about 8 s, a tap skips it) while the JPEG is made
     const showing = maths && mathsOn && !document.hidden && !$('maths').hidden;
-    const reveal = showing ? Promise.race([maths.finale({ secs }), new Promise(r => setTimeout(r, 9000))]) : null;
+    const reveal = showing ? Promise.race([maths.finale({ secs, verdict: scored && scored.verdict }), new Promise(r => setTimeout(r, 9000))]) : null;
     if (reveal) { maths.start(); setProgress(1, 'Done'); $('eta').textContent = 'Your stack is ready: tap the picture to skip ahead.'; }
     refPhoto = out.ref || 0;
     basePixels = new ImageData(new Uint8ClampedArray(out.data.buffer || out.data), out.width, out.height);
@@ -708,9 +746,56 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
     if (SUBJECT_TAG[lastSubject]) $('resultInfo').textContent += ' · ' + SUBJECT_TAG[lastSubject];
     if (!reveal) save();
     $('mathsAfter').hidden = !(maths && maths.canReplay); $('shareVideo').hidden = true; vnote('');
+    showHow(scored);
     done();
     scrollTo({ top: 0, behavior: 'smooth' });
+    if (scored) keepThumb(scored, basePixels);
   }
+
+  // ---------- how you did, and your records on this phone (records.js) ----------
+  let lastKind = null;
+  function scoreStack(stats) {
+    const R = self.SpoodRecords, card = R && R.cardOf(stats);
+    if (!card) return null;
+    try {
+      const key = R.burstKey(files), r = R.score(R.load(), card, { mode: lastSubject, key, t: Date.now() });
+      if (!R.save(r.store)) log('records: could not be kept (storage full or private mode)');
+      lastKind = r.verdict.kind;
+      return Object.assign(r, { key: r.verdict.kind + ':' + key });
+    } catch (e) { log('records: ' + (e.message || e)); return null; }
+  }
+  function showHow(scored) {
+    const box = $('howDid');
+    if (!scored) { box.hidden = true; return; }
+    SpoodRecords.renderHow(box, scored.verdict, () => showRecords(scored.verdict.kind));
+    box.hidden = false;
+  }
+  /** a small picture of the stack, kept only while it holds a record */
+  async function keepThumb(scored, px) {
+    const R = self.SpoodRecords;
+    if (!px || !R.holders(scored.store).has(scored.key)) { R.keepThumbs(scored.store, null); return; }
+    try {
+      const f = 160 / Math.max(px.width, px.height), w = Math.max(1, Math.round(px.width * f)), h = Math.max(1, Math.round(px.height * f));
+      const bm = await createImageBitmap(px, { resizeWidth: w, resizeHeight: h, resizeQuality: 'medium' });
+      const c = document.createElement('canvas'); c.width = w; c.height = h; c.getContext('2d').drawImage(bm, 0, 0); bm.close();
+      R.keepThumbs(scored.store, { key: scored.key, url: c.toDataURL('image/jpeg', 0.72) });
+      c.width = c.height = 0;
+    } catch (e) { R.keepThumbs(scored.store, null); }
+  }
+  function showRecords(kind) {
+    const R = self.SpoodRecords, box = $('records');
+    if (!R) return;
+    R.renderAll(box, R.load(), R.loadThumbs(), kind || lastKind || R.kindOf(savedSubject()), {
+      onClose: () => { box.hidden = true; },
+      onReset: () => {
+        if (!confirm('Start the records afresh? Every record and the stack count on this phone are forgotten. Your stacks themselves are not touched.')) return;
+        R.forget(); $('howDid').hidden = true; showRecords(kind);
+      }
+    });
+    box.hidden = false;
+    box.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  $('recordsBtn').addEventListener('click', () => { if (!busy) showRecords(); });
 
   // ---------- after the stack: the maths again, at its full length, and as a video ----------
   function dockMaths(on) {
@@ -845,7 +930,7 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
   // memory only ever grows while they run, so they are closed and started afresh), any scratch
   // file left by a stack that was cut off, photos still waiting from the share sheet, the
   // picture on screen and the maths view's previews, and the record of
-  // stacks cut short (so it goes back to all cores). Kept: your settings and the app itself (so
+  // stacks cut short (so it goes back to all cores). Kept: your settings, your records and the app itself (so
   // it still works offline). It ends by starting the page afresh: the only sure way for the
   // page's own memory to be handed back too. A version on screen that isn't saved yet is saved
   // first.
@@ -900,7 +985,7 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
     if (scratchN) parts.push(`${scratchN} leftover scratch file${scratchN > 1 ? 's' : ''} (${MB(scratch)})`);
     if (shared) parts.push(`${shared} photo${shared > 1 ? 's' : ''} waiting from the share sheet`);
     if (cutShort) parts.push('the record of stacks cut short (back to all cores)');
-    const msg = (parts.length ? 'Cleared ' + parts.join(', ') : 'Cleared') + (got.length ? '; ' + got.join('; ') : '') + '. Kept: your settings and the app itself.';
+    const msg = (parts.length ? 'Cleared ' + parts.join(', ') : 'Cleared') + (got.length ? '; ' + got.join('; ') : '') + '. Kept: your settings, your records and the app itself.';
     try { sessionStorage.setItem('spood-cleared', JSON.stringify({ msg, engine: engineMem })); } catch (e) { /* private mode */ }
     location.replace(new URL('./', location.href).href);      // a fresh start: the page's own memory goes too
   }

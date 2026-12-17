@@ -512,6 +512,7 @@
     function finale(o = {}) {
       if (!S) reset();
       if (o.secs) S.secs = o.secs;
+      if (o.verdict) S.verdict = o.verdict;              // how it did against your other stacks (records.js): a line on the closing card
       return new Promise(res => {
         const now = performance.now();
         S.fin = { secs: S.secs || null, done: false, resolve() { if (!this.done) { this.done = true; res(); } } };
@@ -1627,16 +1628,22 @@
           const A = area(), sh = S.sharp, used = S.box ? S.box.used.length : S.photos.filter(Boolean).length, n = S.n || used;
           const lm = S.matches.reduce((acc, m) => acc + (m.inliers || 0), 0), moved = S.flows.filter(f => f.accepted).length, secs = S.fin && S.fin.secs;
           const head = sh ? `${(sh.stack / Math.max(1e-3, sh.bestShare)).toFixed(1)}× the sharp area of your best photo` : 'your stack';
+          // how it did against your other stacks on this phone: the longest wording that fits
+          const vd = S.verdict, hot = vd && /^(new|equal|first)$/.test(vd.cls);
+          g.save(); g.font = `600 10.5px ${MONO}`;
+          const vt = vd && vd.short ? vd.short.map(t => (vd.cls === 'new' ? '★ ' : '') + t).find(t => g.measureText(t).width <= A.w - 34) : null;
+          g.restore();
           const lines = [`${used} of ${n} photos used`, lm ? `${fmt(lm)} landmarks matched` : null,
             moved ? `moved parts corrected in ${moved} photo${moved > 1 ? 's' : ''}` : 'nothing needed correcting for movement',
             sh ? `sharp across ${Math.round(100 * sh.stack)}% of the frame (best photo ${Math.round(100 * sh.bestShare)}%)` : null,
             secs ? `stacked in ${secs} s` : null].filter(Boolean);
-          const h = 30 + lines.length * 15, y = A.y + A.h - h - 6 + (1 - a) * 18;
+          const vh = vt ? 17 : 0, h = 30 + vh + lines.length * 15, y = A.y + A.h - h - 6 + (1 - a) * 18;
           g.save(); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.globalAlpha *= a;
           g.fillStyle = 'rgba(11,17,16,.86)'; roundRect(g, A.x + 6, y, A.w - 12, h, 9); g.fill();
           g.strokeStyle = 'rgba(79,194,185,.45)'; g.stroke();
           label(g, head, A.x + 16, y + 19, { size: 11.5, color: C.amber, weight: 600 });
-          lines.forEach((ln, k) => label(g, ln, A.x + 16, y + 37 + k * 15, { size: 10, color: C.ink }));
+          if (vt) label(g, vt, A.x + 16, y + 37, { size: 10.5, color: hot ? C.accent : C.muted, weight: 600 });
+          lines.forEach((ln, k) => label(g, ln, A.x + 16, y + 37 + vh + k * 15, { size: 10, color: C.ink }));
           g.restore();
         }
       }
