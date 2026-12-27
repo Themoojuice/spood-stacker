@@ -329,6 +329,7 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
       else if (d.type === 'selection') showSelection(d.sel);
       else if (d.type === 'done') finish(d.out);
       else if (d.type === 'error') fail(d.message);
+      else if (d.type === 'stale') restartUpdated();
       else if (d.type === 'mem' && memWait) { memWait(d.heap); memWait = null; }
     };
     worker.onerror = e => { e.preventDefault(); if (!ready) engineStatus('could not start. Reload the app.'); else fail(e.message || 'The stacking engine stopped.'); };
@@ -420,18 +421,21 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
   drop.addEventListener('drop', e => addFiles(e.dataTransfer.files));
   input.addEventListener('change', () => { addFiles(input.files); input.value = ''; });
 
+  const MOST = 30;                                          // photos in one stack
+  let leftOff = 0;
   function addFiles(list) {
     if (busy) return;
     const imgs = [...list].filter(f => /^image\//.test(f.type) || /\.(jpe?g|png|webp)$/i.test(f.name));
     if (!imgs.length) { showPickError('Those files are not photos. Choose JPEG or PNG images.'); return; }
-    files = files.concat(imgs).slice(0, 30);
+    files = files.concat(imgs);
     files.sort((a, b) => (a.lastModified - b.lastModified) || a.name.localeCompare(b.name, undefined, { numeric: true }));
+    leftOff = Math.max(0, files.length - MOST); files = files.slice(0, MOST);   // the first ones by time
     renderChosen();
   }
   function renderChosen() {
     const t = $('thumbs'); t.querySelectorAll('img').forEach(i => URL.revokeObjectURL(i.src)); t.textContent = '';
     files.forEach(f => { const i = new Image(); i.src = URL.createObjectURL(f); i.alt = f.name; i.loading = 'lazy'; t.appendChild(i); });
-    $('count').textContent = files.length === 1 ? '1 photo — add at least one more' : `${files.length} photos`;
+    $('count').textContent = files.length === 1 ? '1 photo — add at least one more' : `${files.length} photos` + (leftOff ? `: the first ${MOST} by time. ${leftOff} more left off, because ${MOST} is the most in one stack` : '');
     S.chosen.hidden = files.length === 0; refreshGo();
   }
   function refreshGo() { $('go').disabled = busy || files.length < 2 || !ready; $('clearRow').hidden = $('recordsRow').hidden = busy; }
@@ -564,7 +568,7 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
       try { localStorage.setItem('spood-running', document.hidden ? 'away' : '1'); } catch (e) { /* private mode */ }
       if (cutShort) log(`fewer cores: ${cutShort > 1 ? 'two earlier stacks were' : 'an earlier stack was'} cut off on screen`);
       lastSubject = subject(); lastTame = lastSubject === 'tame';
-      worker.postMessage({ files, taken, opts: { maxSide, lowMemory: lowMem, noHelpers: oneCore || coresCap === 0, maxHelpers: Math.min(coresCap, retryCores) === Infinity ? undefined : Math.min(coresCap, retryCores), tame: lastTame, eggs: lastSubject === 'eggs', silk: lastSubject === 'silk', peek: !!maths && mathsOn } });
+      worker.postMessage({ files, taken, opts: { maxSide, lowMemory: lowMem, noHelpers: oneCore || coresCap === 0, maxHelpers: Math.min(coresCap, retryCores) === Infinity ? undefined : Math.min(coresCap, retryCores), tame: lastTame, eggs: lastSubject === 'eggs', silk: lastSubject === 'silk', afterStale, peek: !!maths && mathsOn } });
     } catch (e) { fail(e.message || String(e)); }
   }
 
@@ -852,6 +856,15 @@ ul.left { margin: 0; padding-left: 1.2em; color: var(--muted); font-size: .92rem
     document.body.appendChild(a); a.click(); a.remove();
     $('savedNote').textContent = `Saved to Downloads as ${result.name}. Tap the picture to open it full size.`;
     $('save').classList.add('ghost'); $('save').classList.remove('primary');
+  }
+  // the app was updated while it was starting, and its workers got different versions of the
+  // engine: start them again (once), now both from the updated copy, and carry on with the stack
+  let afterStale = false;
+  function restartUpdated() {
+    afterStale = true; busy = false;
+    log('the app was just updated: starting the engine again');
+    if (worker) worker.terminate();
+    engineStatus('updating…'); autoStart = true; startWorker();
   }
   function fail(m) {
     const oom = /memory|alloc|abort|OOM/i.test(m);

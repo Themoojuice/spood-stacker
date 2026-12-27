@@ -151,8 +151,27 @@ function vsTruth(cv, img, truthW) {
     const vx = SXX[i] - MX[i] * MX[i], vy = SYY[i] - MY[i] * MY[i], cxy = SXY[i] - MX[i] * MY[i];
     ss += ((2 * MX[i] * MY[i] + C1) * (2 * cxy + C2)) / ((MX[i] ** 2 + MY[i] ** 2 + C1) * (vx + vy + C2)); k++;
   }
+  const soft = goneSoft(cv, x, y, use);
   [x, y, xx, yy, xy, mx, my, sxx, syy, sxy].forEach(m => m.delete());
-  return { psnr, ssim: ss / Math.max(1, k) };
+  return { psnr, ssim: ss / Math.max(1, k), soft };
+}
+
+/** The share (%) of the picture's detailed parts that came out soft: neighbourhoods about 1% of
+    the long side where the answer has edges but the stack's are less than half as steep. PSNR and
+    SSIM add up the whole frame, and can rise while a spider's eyes go out of focus; this can't. */
+function goneSoft(cv, x, y, use) {
+  const w = x.cols, h = x.rows, sg = 0.01 * Math.max(w, h), steep = m => {
+    const gx = new cv.Mat(), gy = new cv.Mat(), b = new cv.Mat(); cv.GaussianBlur(m, b, new cv.Size(0, 0), 1, 1);
+    cv.Sobel(b, gx, cv.CV_32F, 1, 0, 3, 0.125); cv.Sobel(b, gy, cv.CV_32F, 0, 1, 3, 0.125); b.delete();
+    cv.multiply(gx, gx, gx); cv.multiply(gy, gy, gy); cv.add(gx, gy, gx); gy.delete();
+    // (fourth power before averaging: the steepest edges speak for the neighbourhood, not its flat parts)
+    cv.multiply(gx, gx, gx); cv.GaussianBlur(gx, gx, new cv.Size(0, 0), sg, sg); return gx;
+  };
+  const a = steep(x), b = steep(y), A = a.data32F, B = b.data32F; let n = 0, s = 0;
+  const T = (2.5 / 255) ** 4;                             // edges of 2.5 levels a pixel or more
+  for (let i = 0; i < A.length; i += 3) if (use[i] && B[i] > T) { n++; if (A[i] < B[i] / 16) s++; }
+  a.delete(); b.delete();
+  return 100 * s / Math.max(1, n);
 }
 
 /** Per-pixel difference (0..1) of two aligned images, lightly blurred so
@@ -318,7 +337,9 @@ async function main() {
       refKind = 'truth';
       for (const [r, img, set] of [[ra, imgA, 'A'], [rb, imgB, 'B']]) {
         const tf = truthFor(r); if (!tf) continue;
-        const t = await L.readRGBA(tf, opt.size), rg = L.register(cv, t, img), tw = L.warpRGBA(cv, t, rg.H, img.width, img.height);
+        // the answer is drawn in the reference photo's view and the stack is a crop of that view
+        const t = await L.readRGBA(tf, opt.size), at = L.placeInRef(cv, img, await L.readRGBA(L.burstPhotos(dir)[r.ref - 1], opt.size));
+        const tw = at ? L.cutRGBA(t, at.x, at.y, img.width, img.height) : L.warpRGBA(cv, t, L.register(cv, t, img).H, img.width, img.height);
         const m = vsTruth(cv, img, tw);
         if (set === 'A') { mA = m; refImg = tw; } else mB = m;
       }
@@ -344,7 +365,7 @@ async function main() {
       meanDiff, changedPct, identical, registration: { inliers: reg.inliers, ecc: reg.ok }, sheet: path.basename(file) };
     rows.push(row);
     console.log(`  ${identical ? 'identical' : `differs: mean ${meanDiff.toFixed(2)}/255, ${changedPct.toFixed(2)}% of pixels by more than 6/255`}` +
-      (mA && mB ? ` · PSNR vs truth A ${mA.psnr.toFixed(2)} → B ${mB.psnr.toFixed(2)} dB · SSIM ${mA.ssim.toFixed(4)} → ${mB.ssim.toFixed(4)}` : '') +
+      (mA && mB ? ` · PSNR vs truth A ${mA.psnr.toFixed(2)} → B ${mB.psnr.toFixed(2)} dB · SSIM ${mA.ssim.toFixed(4)} → ${mB.ssim.toFixed(4)} · gone soft ${mA.soft.toFixed(1)}% → ${mB.soft.toFixed(1)}%` : '') +
       `\n  sheet: ${file}`);
   }
   fs.writeFileSync(path.join(out, 'summary.json'), JSON.stringify({ a: A.label, b: B.label, size: opt.size, rows }, null, 1));
@@ -355,11 +376,12 @@ async function main() {
 function indexHtml(A, B, rows) {
   const n = (v, d = 2) => (v === undefined || v === null || Number.isNaN(v)) ? '–' : (+v).toFixed(d);
   const delta = (a, b, d) => (a === undefined || b === undefined) ? '' : `<b class="${b - a > 0 ? 'up' : b - a < 0 ? 'down' : ''}">${b - a >= 0 ? '+' : ''}${(b - a).toFixed(d)}</b>`;
-  const tr = rows.map(r => r.error ? `<tr><td>${esc(r.name)}</td><td colspan="6" class="down">${esc(r.error)}</td></tr>` : `<tr>
+  const tr = rows.map(r => r.error ? `<tr><td>${esc(r.name)}</td><td colspan="7" class="down">${esc(r.error)}</td></tr>` : `<tr>
     <td><a href="#${esc(r.name)}">${esc(r.name)}</a></td>
     <td>${r.identical ? '<span class="same">identical</span>' : `${n(r.changedPct)}% changed`}</td>
     <td>${n(r.a.psnr)} → ${n(r.b.psnr)} ${delta(r.a.psnr, r.b.psnr, 2)}</td>
     <td>${n(r.a.ssim, 4)} → ${n(r.b.ssim, 4)} ${delta(r.a.ssim, r.b.ssim, 4)}</td>
+    <td>${n(r.a.soft, 1)} → ${n(r.b.soft, 1)}%</td>
     <td>${n(r.a.secs, 1)} → ${n(r.b.secs, 1)} s</td>
     <td>${r.a.used ?? '–'} → ${r.b.used ?? '–'}</td></tr>`).join('');
   const imgs = rows.filter(r => !r.error).map(r => `<h2 id="${esc(r.name)}">${esc(r.name)}</h2><a href="${esc(r.sheet)}"><img src="${esc(r.sheet)}" alt="Contact sheet for ${esc(r.name)}"></a>`).join('');
@@ -367,8 +389,8 @@ function indexHtml(A, B, rows) {
 <style>body{margin:0;padding:20px 16px;background:#141917;color:#e8ece9;font:15px/1.5 system-ui,sans-serif}main{max-width:1900px;margin:0 auto}
 table{border-collapse:collapse;margin:12px 0 24px}td,th{padding:6px 12px;border-bottom:1px solid #2c3733;text-align:left}th{color:#9aa8a0;font-weight:600}
 a{color:#7fd3cb}img{max-width:100%;height:auto;border-radius:8px}.up{color:#7fe0c0}.down{color:#ff8a8a}.same{color:#7fe0c0}code{color:#ffcf8a}</style></head>
-<body><main><h1>Engine compare</h1><p>A: <code>${esc(A.label)}</code><br>B: <code>${esc(B.label)}</code><br>Working size ${opt.size}px. PSNR/SSIM are against the synthetic truth (higher is better); blank where a burst has none.</p>
-<table><tr><th>Burst</th><th>A vs B</th><th>PSNR dB (A → B)</th><th>SSIM (A → B)</th><th>Time</th><th>Photos used</th></tr>${tr}</table>${imgs}</main></body></html>`;
+<body><main><h1>Engine compare</h1><p>A: <code>${esc(A.label)}</code><br>B: <code>${esc(B.label)}</code><br>Working size ${opt.size}px. PSNR/SSIM are against the synthetic truth (higher is better); blank where a burst has none. Gone soft: the share of the detailed parts whose edges came out less than half as steep as the truth’s (lower is better; it sees soft eyes, which PSNR does not).</p>
+<table><tr><th>Burst</th><th>A vs B</th><th>PSNR dB (A → B)</th><th>SSIM (A → B)</th><th>Gone soft</th><th>Time</th><th>Photos used</th></tr>${tr}</table>${imgs}</main></body></html>`;
 }
 
 main().catch(e => { console.error(e && e.stack || e); process.exit(1); });

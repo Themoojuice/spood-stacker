@@ -117,7 +117,7 @@ def setae(rng, mask, base, n, length, shade):
     return img
 
 
-def spider(rng, cx, cy, size, leg_depths, body_depth=(0.18, 0.42), shift=(0, 0)):
+def spider(rng, cx, cy, size, leg_depths, body_depth=(0.18, 0.42), shift=(0, 0), glossy=False):
     parts = []
     # legs first (they are under the body); each leg is a chain of short segments
     angles = [-150, -125, -100, -70, 70, 100, 125, 150]
@@ -158,8 +158,11 @@ def spider(rng, cx, cy, size, leg_depths, body_depth=(0.18, 0.42), shift=(0, 0))
         al = np.clip((1 - r2) * min(rx, ry) / 2.0, 0, 1).astype(np.float32)          # ~2 px antialiased rim
         dep = (dz[0] + (dz[1] - dz[0]) * np.clip((yy - (ey - ry)) / (2 * ry), 0, 1) + 0.03 * r2).astype(np.float32)
         shade = 0.6 + 0.4 * np.sqrt(np.clip(1 - r2, 0, 1))
+        if glossy and not abd:                  # a bare, polished carapace: soft shapes and a few faint marks, no texture
+            shade = shade * (1 + 0.16 * cv2.GaussianBlur(fractal(rng, H, W, 6, 8), (0, 0), 2.5))
         col = (np.array(tint, np.float32)[None, None] * shade[..., None]).astype(np.float32)
-        hair = setae(rng, al, None, nh, size * 0.09,
+        hair = setae(rng, al, None, 60 if glossy and not abd else nh, size * 0.09,
+                     [(0.30, 0.24, 0.20)] if glossy and not abd else
                      [(0.92, 0.88, 0.80), (0.85, 0.55, 0.20), (0.03, 0.03, 0.03), (0.6, 0.6, 0.6)])
         m = hair.sum(2) > 0
         col[m] = hair[m]
@@ -320,6 +323,11 @@ SCENES = {
     'bokeh': dict(n=8, f=(0.10, 0.70), lean=0.05, par=0.08, orient=1, seed=31, moved=None, bg='bokeh',
                   legs=[(0.30, 0.10), (0.35, 0.70), (0.30, 0.15), (0.40, 0.75),
                         (0.30, 0.08), (0.35, 0.68), (0.32, 0.12), (0.40, 0.72)]),
+    # two photos of a spider with a bare, glossy carapace: a grainy one sharp everywhere but the
+    # head (as when a finished, sharpened stack goes back in) and a clean one with the head sharp.
+    # The grain must not be taken for detail: the head has to come from the clean photo.
+    'glossy': dict(n=2, f=(0.22, 0.60), lean=0.01, par=0.01, orient=1, seed=61, moved=None, noise=(6.0, 1.6), glossy=True,
+                   legs=[(0.35, 0.55)] * 4 + [(0.30, 0.20)] * 4),
     # spider on an insect screen: repeating texture behind a subject with parallax
     'mesh': dict(n=8, f=(0.14, 0.66), lean=0.05, par=0.07, orient=1, seed=5, moved=None, bg='mesh',
                  legs=[(0.30, 0.10), (0.35, 0.70), (0.30, 0.15), (0.40, 0.75),
@@ -331,7 +339,7 @@ def make(name):
     sc = SCENES[name]
     rng = np.random.default_rng(sc['seed'])
     bg = mesh(rng) if sc.get('bg') == 'mesh' else night(rng) if sc.get('bg') == 'night' else bokeh(rng) if sc.get('bg') == 'bokeh' else bark(rng)
-    base = spider(np.random.default_rng(sc['seed'] + 100), W * 0.47, H * 0.42, 210, sc['legs'])
+    base = spider(np.random.default_rng(sc['seed'] + 100), W * 0.47, H * 0.42, 210, sc['legs'], glossy=sc.get('glossy', False))
     moved = spider(np.random.default_rng(sc['seed'] + 100), W * 0.47, H * 0.42, 210, sc['legs'],
                    shift=sc['moved']) if sc['moved'] else None
     d = os.path.join(OUT, name); os.makedirs(os.path.join(d, 'truth'), exist_ok=True)
@@ -359,7 +367,9 @@ def make(name):
             parts.append(warp_part(p, Mc @ parallax(dm, k, n, sc['par'])))
         img = vignette(render(parts, focus))
         truth = vignette(achievable(parts, *sc['f']))
-        img = img + rng.normal(0, sc.get('noise', 1.6) / 255, img.shape).astype(np.float32)
+        noise = sc.get('noise', 1.6)
+        noise = noise[k] if isinstance(noise, tuple) else noise
+        img = img + rng.normal(0, noise / 255, img.shape).astype(np.float32)
         u8 = (np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8)
         t8 = (np.clip(truth, 0, 1) * 255 + 0.5).astype(np.uint8)
         cv2.imwrite(os.path.join(d, 'truth', f'{k + 1:02d}.png'), cv2.cvtColor(t8, cv2.COLOR_RGB2BGR))

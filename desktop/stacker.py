@@ -47,6 +47,47 @@ def focus_measure(gray, sigma=4.0):
     return cv2.GaussianBlur(lap * lap, (0, 0), sigma)
 
 
+# Grain is not detail (as engine.js, "grain is not detail"): at one or two pixels a photo's grain scores
+# like texture, and on a smooth part (a glossy carapace, an eye) the noisiest photo won, not the
+# sharpest. Halving a picture leaves white grain a quarter of its energy; real detail keeps its own.
+GRAIN = (0.42, 0.7)                 # coarser/finer energy: grain ... detail
+GRAIN_STRONG = (8e-3, 2e-2, 0.4)    # energy no grain reaches: from ... surely, times 0.4 for each coarser scale
+DETAIL_AT = (1, 0.25, 0.0625)       # what detail borne out at 1, 2 and 4 px counts for
+DETAIL_FLOOR = 5e-6                 # below about half a level nothing is told apart
+GRAIN_OVER = (4, 3, 2)              # smoothing (px at the coarser scale) before two scales are compared
+
+
+def halve(m):
+    """Half size, exactly two to one (an odd side gets one more row or column first)."""
+    h, w = m.shape[:2]
+    if h % 2 or w % 2:
+        m = cv2.copyMakeBorder(m, 0, h % 2, 0, w % 2, cv2.BORDER_REPLICATE)
+    return cv2.resize(m, (m.shape[1] // 2, m.shape[0] // 2), interpolation=cv2.INTER_AREA)
+
+
+def enlarge(m, k, h, w):
+    return cv2.resize(m, (m.shape[1] * k, m.shape[0] * k), interpolation=cv2.INTER_LINEAR)[:h, :w]
+
+
+def detail_map(gray):
+    """How much detail a photo holds, grain aside (full size), and where each of the three finest
+    scales is detail and not grain (0..1, each map at half that scale's size)."""
+    E, g, sg = [], gray, 4.0
+    for L in range(len(DETAIL_AT) + 1):
+        E.append(focus_measure(g, max(0.8, sg)))
+        g, sg = halve(g), sg / 2
+    h, w = gray.shape
+    F, trust = np.full((h, w), DETAIL_FLOOR, np.float32), []
+    for L, at in enumerate(DETAIL_AT):
+        fine, s = halve(E[L]), GRAIN_OVER[L]
+        ratio = cv2.GaussianBlur(E[L + 1], (0, 0), s) / (cv2.GaussianBlur(fine, (0, 0), s) + 1e-12)
+        s0, s1 = GRAIN_STRONG[0] * GRAIN_STRONG[2] ** L, GRAIN_STRONG[1] * GRAIN_STRONG[2] ** L
+        t = np.clip(np.maximum((ratio - GRAIN[0]) / (GRAIN[1] - GRAIN[0]), (fine - s0) / (s1 - s0)), 0, 1).astype(np.float32)
+        trust.append(t)
+        F += at * enlarge(fine * t, 2 << L, h, w)
+    return F, trust
+
+
 def guided_filter(I, p, r, eps):
     """Plain grey-guide guided filter (He et al.)."""
     k = (2 * r + 1, 2 * r + 1)
@@ -672,8 +713,8 @@ def collapse(lp):
     return img
 
 
-def soft_weights(aligned, ghosts, power=4.0, sigma=4.0, refine=True):
-    F = np.stack([focus_measure(to_gray(a), sigma) for a in aligned])
+def soft_weights(aligned, ghosts, power=4.0, refine=True, maps=None):
+    F = np.stack([m[0] for m in (maps or [detail_map(to_gray(a)) for a in aligned])])
     G = np.stack(ghosts)
     # relative sharpness, against the sharpest photo that has pixels there
     F = np.minimum(1, F / (np.where(G > 0.02, F, 0).max(0, keepdims=True) + 1e-9))
@@ -722,7 +763,10 @@ def fuse_hybrid(aligned, ghosts, levels=6, fine_levels=3, sel_sigma=None, valid=
     strong, confident texture (setae), the detail comes from the sharpest photos:
     every photo at least MERGE_FROM as sharp as the best at a spot is merged in,
     as far as its detail agrees with the best photo's (ROBUST x the band's noise)."""
-    W, F = soft_weights(aligned, ghosts, power=4.0)
+    maps = [detail_map(to_gray(a)) for a in aligned]
+    trust = [m[1] for m in maps]
+    W, F = soft_weights(aligned, ghosts, power=4.0, maps=maps)
+    del maps
     lps = [lap_pyr(a, levels) for a in aligned]
     gws = [gauss_pyr(w, levels) for w in W]
     gh = [gauss_pyr(g, levels) for g in ghosts]
@@ -750,7 +794,8 @@ def fuse_hybrid(aligned, ghosts, levels=6, fine_levels=3, sel_sigma=None, valid=
         if L < fine_levels:
             raw = np.abs(stack).sum(-1)
             G = np.stack([g[L] for g in gh])
-            e = np.stack([cv2.GaussianBlur(x, (0, 0), SEL_SIGMA if sel_sigma is None else sel_sigma) for x in raw]) * G
+            e = np.stack([cv2.GaussianBlur(x, (0, 0), SEL_SIGMA if sel_sigma is None else sel_sigma) * enlarge(t[L], 2, *x.shape)
+                          for x, t in zip(raw, trust)]) * G
             k = e.argmax(0)
             mx = np.take_along_axis(stack, k[None, ..., None], 0)[0]
             if MERGE:

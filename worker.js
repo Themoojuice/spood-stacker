@@ -18,6 +18,11 @@ class HelperPool {
       const w = new Worker('helper.js');
       w.onmessage = e => {
         const m = e.data;
+        if (m.ready && m.engine !== self.SalticidStacker.id) {
+          // the app was updated between this worker's start and the helper's: two versions of the
+          // engine must not share a stack. The page starts everything afresh (see onmessage).
+          this.stale = true; try { w.terminate(); } catch (x) { /* already gone */ } resolve(); return;
+        }
         if (m.ready) { this.workers.push(w); this.idle.push(w); resolve(); this.pump(); return; }
         if ('progress' in m) { const job = this.pending.get(m.id); if (job && job.onProgress) job.onProgress(m.progress); return; }
         const job = this.pending.get(m.id); this.pending.delete(m.id);
@@ -230,6 +235,13 @@ self.onmessage = async ev => {
   const { files, taken, opts } = ev.data;
   if (!opts.noHelpers) warm();
   if (pool && !opts.noHelpers) await pool.ready;
+  // an app update caught halfway (see HelperPool): the page restarts this worker, now all new; if
+  // that has not helped, one version alone does the stack on one core
+  if (pool && pool.stale) {
+    if (!opts.afterStale) { postMessage({ type: 'stale' }); return; }
+    pool.stop(); pool = null; opts.noHelpers = true;
+    postMessage({ type: 'log', m: 'the app is halfway through an update: working on one core' });
+  }
   const wantHelpers = pool && pool.size > 0 && !opts.noHelpers;
   const maxHelpers = opts.maxHelpers === undefined ? Infinity : opts.maxHelpers;
   const store = await scratchStore(wantHelpers);
