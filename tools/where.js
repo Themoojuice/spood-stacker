@@ -12,7 +12,10 @@ const sharp = require('sharp');
   const lined = {}; const dbg = {};
   const t0 = Date.now();
   const res = await engine.stackFrames(cv, frames, { maxSide, keepAll: !!process.env.KEEPALL,
-    onFrame: f => { lined[f.photo] = f; }, onDebug: (n, d) => { dbg[n] = d; } });
+    onDebug: (n, d) => {
+      dbg[n] = d;
+      if (n === 'flowed') d.grays.forEach((g, i) => { if (g) lined[i + 1] = { ref: i === d.ref, width: d.width, grey: Uint8Array.from(g, v => v * 255) }; });
+    } });
   console.log('secs', (Date.now() - t0) / 1000, res.width, res.height);
   fs.writeFileSync(path.join(out, 'log.txt'), res.log.join('\n'));
   await L.writeRGBA(path.join(out, 'result.png'), res);
@@ -27,12 +30,15 @@ const sharp = require('sharp');
     for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) wm[y * cw + x] = m[(y + y0) * w.width + x + x0];
     const wbuf = Buffer.from(Uint8Array.from(wm, v => Math.min(255, v * 255)));
     const wsm = await sharp(wbuf, { raw: { width: cw, height: ch, channels: 1 } }).resize(tw, th).extractChannel(0).raw().toBuffer();
-    const img = await sharp(Buffer.from(f.data.buffer, f.data.byteOffset, f.data.length), { raw: { width: f.width, height: f.height, channels: 4 } }).resize(tw, th).removeAlpha().raw().toBuffer();
+    // the lined-up photo (its grey copy), cropped like the stack
+    const cut = Buffer.alloc(box.w * box.h);
+    for (let y = 0; y < box.h; y++) cut.set(f.grey.subarray((y + box.y) * f.width + box.x, (y + box.y) * f.width + box.x + box.w), y * box.w);
+    const img = await sharp(cut, { raw: { width: box.w, height: box.h, channels: 1 } }).resize(tw, th).extractChannel(0).raw().toBuffer();
     const o = Buffer.alloc(tw * th * 3);
     for (let i = 0; i < tw * th; i++) {
       const a = Math.min(1, wsm[i] / 255 * 2.5);
       for (let c = 0; c < 3; c++) {
-        const v = img[i * 3 + c];
+        const v = img[i];
         o[i * 3 + c] = Math.min(255, v * (0.12 + 1.6 * a));
       }
     }

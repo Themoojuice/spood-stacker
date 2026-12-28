@@ -164,4 +164,29 @@ function warpRGBA(cv, img, H, w, h) {
   return res;
 }
 
-module.exports = { ROOT, needSharp, loadCv, burstPhotos, decodeLikeApp, readRGBA, writeRGBA, grayF, register, warpRGBA, mul3, inv3 };
+/** Where a stack sits in its reference photo: {x, y}, whole pixels. The engine only crops the
+    reference photo's frame, on a grid of 4 px (largestRect), so nothing has to be estimated: both
+    are shrunk 4 times and the offset with the least difference is the place. (Fitting a warp from
+    the picture content instead, as this did until Dec 2026, bent the answer to match the stack: it
+    hid line-up errors by up to 6 dB and, on a repeating mesh, scored two nearly identical stacks
+    3 dB apart.) null if the stack isn't a crop of the photo at the same scale. */
+function placeInRef(cv, img, photo) {
+  if (img.width > photo.width || img.height > photo.height) return null;
+  const q = g => { const o = new cv.Mat(); cv.resize(g, o, new cv.Size(Math.floor(g.cols / 4), Math.floor(g.rows / 4)), 0, 0, cv.INTER_AREA); g.delete(); return o; };
+  const cut = (im, w, h) => { const g = grayF(cv, im), r = g.roi(new cv.Rect(0, 0, w, h)), c = r.clone(); r.delete(); g.delete(); return c; };
+  const a = q(cut(img, img.width - img.width % 4, img.height - img.height % 4)), b = q(cut(photo, photo.width - photo.width % 4, photo.height - photo.height % 4));
+  const w = a.cols, h = a.rows, A = a.data32F, B = b.data32F, W = b.cols;
+  let best = { d: Infinity };
+  const cost = (x, y, step, lim) => { let s = 0; for (let j = 0; j < h; j += step) { const p = j * w, r = (j + y) * W + x; for (let i = j % step; i < w; i += step) s += Math.abs(A[p + i] - B[r + i]); if (s > lim) return Infinity; } return s; };
+  for (let y = 0; y + h <= b.rows; y++) for (let x = 0; x + w <= W; x++) { const d = cost(x, y, 5, best.d); if (d < best.d) best = { d, x, y }; }
+  a.delete(); b.delete();
+  return best.d < Infinity ? { x: best.x * 4, y: best.y * 4 } : null;
+}
+/** The part of an RGBA image a stack placed at (x, y) covers, in warpRGBA's form. */
+function cutRGBA(img, x, y, w, h) {
+  const data = new Uint8ClampedArray(w * h * 4);
+  for (let j = 0; j < h; j++) data.set(img.data.subarray(((y + j) * img.width + x) * 4, ((y + j) * img.width + x + w) * 4), j * w * 4);
+  return { data, width: w, height: h, valid: new Uint8Array(w * h).fill(255) };
+}
+
+module.exports = { placeInRef, cutRGBA, ROOT, needSharp, loadCv, burstPhotos, decodeLikeApp, readRGBA, writeRGBA, grayF, register, warpRGBA, mul3, inv3 };

@@ -33,4 +33,4 @@ onmessage = async e => {
     postMessage({ id: m.id, error: errText(cv, err) });
   }
 };
-cvReady.then(() => postMessage({ ready: true }));
+cvReady.then(() => postMessage({ ready: true, engine: self.SalticidStacker.id }));

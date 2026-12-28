@@ -12,7 +12,7 @@
 
    API (what the page uses; the app can use the same):
      POST /stack        body: 4-byte big-endian header length, JSON header
-                        { files: [{ name, size, taken }], opts: { tame } }, then the files' bytes
+                        { files: [{ name, size, taken }], opts: { tame, eggs, silk } }, then the files' bytes
                         -> { id }
      GET  /jobs/<id>    -> { state: queued|reading|stacking|done|failed, p, stage, log, result, error }
      GET  /jobs/<id>/stack.png   the stack, unsharpened, lossless (for the app to finish like its own)
@@ -66,7 +66,7 @@ async function stackJob(job) {
         read: async () => (await decodeLikeApp(f.path, plan.side)).data };
     });
     const out = await engine.stackFrames(cv, frames, {
-      maxSide: plan.side, stripRows: plan.stripRows, store, sharpen: 0, tame: !!job.opts.tame,
+      maxSide: plan.side, stripRows: plan.stripRows, store, sharpen: 0, tame: !!job.opts.tame, eggs: !!job.opts.eggs, silk: !!job.opts.silk,
       pool: pool ? { size: pool.size, limits: plan.limits, cores: os.cpus().length, run: (n, a, p) => pool.run(n, a, p) } : undefined,
       onProgress: (p, s) => { job.p = p; if (s) job.stage = s; },
       onLog: say,

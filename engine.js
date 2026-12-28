@@ -33,8 +33,14 @@
          to), instead of the engine's own choice. The reference's own pixels are never refused,
          so this is the photo whose sharp part is kept whole (say, the one with the eyes sharp).
    ref: 1-based number of the reference photo (the stack has its geometry and EXIF).  */
-(function (root) {
+(function spoodEngine(root) {
   'use strict';
+
+  /* Which engine this is: a fingerprint of its own code. The coordinator and its helpers each load
+     this file, and right after an app update one could get the old copy from the cache and the
+     other the new one, handing each other work the other version doesn't do the same way. They
+     compare fingerprints before any stacking (worker.js). */
+  const ID = (() => { const t = String(spoodEngine); let h = 0x811c9dc5; for (let i = 0; i < t.length; i++) h = Math.imul(h ^ t.charCodeAt(i), 0x01000193); return (h >>> 0).toString(16) + '-' + t.length; })();
 
   const tick = () => new Promise(r => setTimeout(r, 0));
 
@@ -657,6 +663,14 @@
   const PLAN_MOVED = 0.5;           // agreement with the reference below this (where sharp, at plan size): clearly moved; 0.5..0.65 is left to the full-size check
   const PLAN_LO = 0.25, PLAN_HI = 0.8;   // a spot counts as kept from nothing (a photo at 1/4 of the best sharpness there) to fully (4/5 of it, as "near-equal" elsewhere)
   const PLAN_GAIN = 0.005;          // a photo is taken in only if it adds this share of the sharp detail
+  /* ...or if it is what one part of the picture needs. A share of the whole frame's detail says little
+     about a small smooth part: eyes are dark and glossy and hold 0.3-0.4% of the frame's detail, so
+     the one photo with sharp eyes was left out as "adds nothing" (still, drift and moved bursts:
+     eyes half to two thirds as sharp as they could be, Dec 2026). So each photo left over is also
+     judged by the best it does in any one patch: the detail it adds there, averaged over a
+     neighbourhood of PLAN_PATCH[0] of the long side (blur sigma). Eye photos score 0.09-0.17,
+     photos with nothing of their own 0.06 or less; one near-duplicate may come in with it. */
+  const PLAN_PATCH = [0.02, 0.08];
   const PLAN_TIE = 0.03;            // references keeping within this share of the best are equal: the sharpest centre wins (0.01 cost 0.2-0.4 dB on synthetic bursts: a switch is only worth it when clearly better)
   const PLAN_APART = 0.03;          // a photo from another moment is the reference only if it keeps this much more
 
@@ -829,7 +843,20 @@
         if (s > bg) { bg = s; bj = j; }
       }
       out.gains[bj] = bg;
-      if (bg < PLAN_GAIN) break;
+      if (bg < PLAN_GAIN) {                              // nothing adds enough to the frame: does one add enough to a part of it?
+        const sig = PLAN_PATCH[0] * Math.max(pw, ph), m = new cv.Mat(ph, pw, cv.CV_32F), D = m.data32F;
+        bj = -1; let bp = PLAN_PATCH[1];
+        for (const j of pool) {
+          const f = P[j].f, g = G[j];
+          for (let k = 0; k < N; k++) { const v = wt[k] ? f[k] * g[k] : 0; D[k] = v > have[k] ? wt[k] * (planValue(v / Fmax[k]) - val[k]) : 0; }
+          const o = new cv.Mat(); cv.GaussianBlur(m, o, new cv.Size(0, 0), sig, sig);
+          const O = o.data32F; let mx = 0; for (let k = 0; k < N; k++) if (O[k] > mx) mx = O[k]; o.delete();
+          if (mx > bp) { bp = mx; bj = j; }
+        }
+        m.delete();
+        if (bj < 0) break;
+        (out.patch = out.patch || []).push({ i: bj, best: bp });
+      }
       use.push(bj); pool.splice(pool.indexOf(bj), 1);
       const f = P[bj].f, g = G[bj];
       for (let k = 0; k < N; k++) { const v = f[k] * g[k]; if (v > have[k]) { have[k] = v; if (wt[k]) val[k] = planValue(v / Fmax[k]); } }
@@ -1023,14 +1050,75 @@
     const o = new cv.Mat(); cv.GaussianBlur(l, o, new cv.Size(0, 0), sigma, sigma); l.delete();
     return o;
   }
-  /** focusMeasure at several smoothings, the squared Laplacian made once (the same numbers) */
-  function focusMeasures(cv, g, sigmas) {
-    const b = new cv.Mat(); cv.GaussianBlur(g, b, new cv.Size(0, 0), 0.8, 0.8);
-    const l = new cv.Mat(); cv.Laplacian(b, l, cv.CV_32F, 3); b.delete();
-    cv.multiply(l, l, l);
-    const out = sigmas.map(sg => { const o = new cv.Mat(); cv.GaussianBlur(l, o, new cv.Size(0, 0), sg, sg); return o; });
-    l.delete();
-    return out;
+  /* ---------- grain is not detail ----------
+     The focus measure above looks at a single scale, one or two pixels, and there a photo's grain
+     scores as well as its detail. On a part with little fine texture (a glossy carapace, an eye,
+     a dark wing case) the noisiest photo then wins, not the sharpest: a stack used as an input to
+     another stack, sharpened grain and all, beat a photo with the spider's head in focus over the
+     whole head (27 Dec 2026).
+     Grain gives itself away when the picture is halved: averaging four pixels leaves a quarter of
+     its energy (measured 0.248-0.255 per halving), while an edge or a texture in focus keeps its
+     energy or gains some. So for each photo and each of three scales a map says how far the detail
+     there is borne out by the next coarser scale: 0 (grain) where that holds GRAIN[0] of its
+     energy or less, 1 from GRAIN[1]. It is judged over a neighbourhood (a few pixels of grain can
+     look like anything) and only takes grain away; what passes counts in full, because capping it
+     instead made nearly sharp photos look as good as sharp ones, and averaging them in cost an
+     eighth of the steepness of every edge.
+     And grain is weak: a texture one pixel wide falls away on halving just as grain does, but at
+     several times the strength of any grain (GRAIN_STRONG), so strong detail always counts.
+     Detail that shows only at the coarser scales counts too, for less (DETAIL_AT), so where no
+     photo has anything fine the one with the clearer shapes wins; and where none reaches
+     DETAIL_FLOOR nothing is told apart and the photos are averaged. */
+  const GRAIN = [0.42, 0.7];        // white grain 0.25, a sharpened stack's 0.28-0.42; real detail in the spider's photos 0.8-3
+  const GRAIN_STRONG = [8e-3, 2e-2, 0.4];   // energy no grain reaches: from ... surely (white grain of 12 and 18 levels; the sharpened stack's was 5), times 0.4 for each coarser scale
+  const DETAIL_AT = [1, 0.25, 0.0625];   // what detail borne out at 1, 2 and 4 px counts for
+  const DETAIL_FLOOR = 5e-6;        // about half a level
+  const GRAIN_OVER = [4, 3, 2];     // extra smoothing (px at the coarser scale) before the two scales are compared
+  /** m at half size, exactly two to one: an odd side gets one more row or column first, so a strip of
+      the frame is halved just as the whole frame is */
+  function halve(cv, m) {
+    let ev = m; if (m.rows & 1 || m.cols & 1) { ev = new cv.Mat(); cv.copyMakeBorder(m, ev, 0, m.rows & 1, 0, m.cols & 1, cv.BORDER_REPLICATE); }
+    const o = new cv.Mat(); cv.resize(ev, o, new cv.Size(ev.cols >> 1, ev.rows >> 1), 0, 0, cv.INTER_AREA);
+    if (ev !== m) ev.delete(); return o;
+  }
+  /** m enlarged exactly k times and cut to w x h (its sides were rounded up when it was halved) */
+  function enlarge(cv, m, k, w, h) {
+    const u = new cv.Mat(); cv.resize(m, u, new cv.Size(m.cols * k, m.rows * k), 0, 0, cv.INTER_LINEAR);
+    if (u.cols === w && u.rows === h) return u;
+    const r = u.roi(new cv.Rect(0, 0, w, h)), o = r.clone(); r.delete(); u.delete(); return o;
+  }
+  /** How much detail g (a float grey) holds at half its size (F, smoothed by 4 full-size px) and
+      where that is detail and not grain (trust: one 8-bit map per scale, each at half that scale's size). */
+  function detailMap(cv, g) {
+    const n = DETAIL_AT.length, E = []; let h = g, sg = 4;
+    for (let L = 0; L <= n; L++) {
+      E.push(focusMeasure(cv, h, Math.max(0.8, sg)));
+      if (L === n) break;
+      const d = halve(cv, h); if (h !== g) h.delete(); h = d; sg /= 2;
+    }
+    if (h !== g) h.delete();
+    const hw = E[1].cols, hh = E[1].rows, F = new cv.Mat(hh, hw, cv.CV_32F, new cv.Scalar(DETAIL_FLOOR)), O = F.data32F, trust = [];
+    for (let L = 0; L < n; L++) {
+      const next = E[L + 1], size = new cv.Size(next.cols, next.rows), ks = new cv.Size(0, 0), s = GRAIN_OVER[L];
+      const fine = halve(cv, E[L]); E[L].delete();
+      const a = new cv.Mat(), b = new cv.Mat(); cv.GaussianBlur(fine, a, ks, s, s); cv.GaussianBlur(next, b, ks, s, s);
+      const A = a.data32F, B = b.data32F, D = fine.data32F, c = 255 / (GRAIN[1] - GRAIN[0]), T = new Uint8Array(A.length);
+      const s0 = GRAIN_STRONG[0] * GRAIN_STRONG[2] ** L, sc = 255 / (GRAIN_STRONG[1] * GRAIN_STRONG[2] ** L - s0);
+      for (let k = 0; k < T.length; k++) { const t = Math.max((B[k] / (A[k] + 1e-12) - GRAIN[0]) * c, (D[k] - s0) * sc); T[k] = t <= 0 ? 0 : t >= 255 ? 255 : t; D[k] *= T[k] / 255; }
+      a.delete(); b.delete(); trust.push({ data: T, cols: size.width, rows: size.height });
+      let at = fine; if (L) { at = enlarge(cv, fine, 1 << L, hw, hh); fine.delete(); }
+      const V = at.data32F, w = DETAIL_AT[L]; for (let k = 0; k < O.length; k++) O[k] += w * V[k];
+      at.delete();
+    }
+    E[n].delete();
+    return { F, trust };
+  }
+  /** One pyramid band's detail (bandEnergy) with its grain taken out: `trust` is that scale's map. */
+  function bandDetail(cv, lap, trust) {
+    const e = bandEnergy(cv, lap), t = cv.matFromArray(trust.rows, trust.cols, cv.CV_8U, trust.data), u = enlarge(cv, t, 2, e.cols, e.rows); t.delete();
+    const E = e.data32F, U = u.data; for (let k = 0; k < E.length; k++) E[k] *= U[k] / 255;
+    u.delete();
+    return e;
   }
 
   /** Where each photo has usable pixels (1) vs the black clamp edge of a clip-on
@@ -1503,6 +1591,22 @@
     if (!half) return null;
     const e0 = pairs ? pairError(H, pairs) : 0, e1 = pairs ? pairError(half, pairs) : 0;
     return e1 < Math.max(4, 0.004 * big, 2 * e0) ? half : null;
+  }
+  /** How well a photo laid over the reference by H matches it: the correlation of their detail
+      (nccBand) at FIT_SIDE across. For choosing between two line-ups of the same photo. */
+  const FIT_SIDE = 800, FIT_CLEAR = 0.02;
+  function lineupScore(cv, srcG, dstG, H, mask, big, pre) {
+    const sc = Math.min(pre, FIT_SIDE / big), k = sc / pre, f = Math.max(0.4, sc);
+    const small = (g) => { const o = new cv.Mat(); cv.resize(g, o, new cv.Size(0, 0), k, k, cv.INTER_AREA); const F = asF(cv, o); if (F !== o) o.delete(); return F; };
+    const s = small(srcG), d = small(dstG), m = new cv.Mat(), size = new cv.Size(d.cols, d.rows);
+    cv.resize(mask, m, size, 0, 0, cv.INTER_NEAREST);
+    const M = cv.matFromArray(3, 3, cv.CV_64F, mul3(mul3([sc, 0, 0, 0, sc, 0, 0, 0, 1], H), [1 / sc, 0, 0, 0, 1 / sc, 0, 0, 0, 1]));
+    const w = new cv.Mat(), wm = new cv.Mat();
+    cv.warpPerspective(s, w, M, size, cv.INTER_LINEAR, cv.BORDER_REFLECT); cv.warpPerspective(m, wm, M, size, cv.INTER_NEAREST, cv.BORDER_CONSTANT, new cv.Scalar(0));
+    cv.bitwise_and(wm, m, wm);
+    const a = nccBand(cv, w, f), b = nccBand(cv, d, f), r = nccScore(a.data32F, b.data32F, wm.data, 1);
+    [s, d, m, M, w, wm, a, b].forEach(x => x.delete());
+    return r;
   }
   function eccStage(cv, srcG, dstG, H, mask, scale, sigma, iters = 100, pre = 1) {
     // shrink first, then gradients at that size (blur scaled to match): same result, a
@@ -2252,6 +2356,9 @@
      to a blur of ~8 px, with mass-preserving (s^3) scaling so a leg that is merely blurred in the
      reference still counts as the same leg there. Decisions are made per connected line, so a
      part goes or stays whole. A line of a photo that the reference doesn't explain is:
+       - left alone if it is a closed outline (LINE_RING): the rim of an eye, a dewdrop. An antenna
+         or a leg is an open curve; an eye rim sharp in one photo and blurred away in the reference
+         used to be cut out as a moved antenna, and the eyes with it;
        - left alone if it wouldn't show in the stack anyway (on most of its length another photo
          has over twice its detail), or if it is texture: one of many lines around it (bark
          streaks, leaf veins shifted by parallax) in a photo at least a little sharper there;
@@ -2279,6 +2386,9 @@
                                     // "the sharpest", let back ghosts where two photos' copies overlap and neither wins outright)
   const LINE_ISO = 0.5, LINE_TEXR = 1.3;   // a line among other lines (their strength around it >= 0.5 of its own) in surroundings
                                     // at least 1.3 x sharper than the reference's is texture (bark streaks, veins): left alone
+  const LINE_RING = [0.5, 0.08, 2.5];   // a closed outline: line and what it encloses fill half their box or more (one ellipse
+                                    // 0.79, a pair of eyes 0.58; loops of legs and texture on the test bursts 0.40 or less), it
+                                    // encloses something (0.08 of the line's own area), and is at most 2.5 x as long as wide
   const LINE_UPR = 10;              // ...and the reference's softer copy within this many px of it goes
   const LINE_COVER = 15;            // lines within this many px of a photo's edge don't count (the fill there makes false ones)
   const LINE_GROW = 5;              // what is left out extends this far past the line (setae, the blur around it)
@@ -2357,6 +2467,26 @@
     st.delete();
     const L = Int32Array.from(lab.data32S); lab.delete();
     return { nl, L, span };
+  }
+  /** Which parts are closed outlines (see LINE_RING): 1 per part. Gaps of a pixel or two are bridged. */
+  function closedParts(cv, parts, w, h) {
+    const L = parts.L, on = Uint8Array.from(L, v => v ? 1 : 0), D = dilateMask(cv, on, w, h, 1), N = w * h;
+    const inv = new cv.Mat(h, w, cv.CV_8U), I = inv.data; for (let k = 0; k < N; k++) I[k] = D[k] ? 0 : 1;
+    const lab = new cv.Mat(), st = new cv.Mat(), ce = new cv.Mat(), nc = cv.connectedComponentsWithStats(inv, lab, st, ce, 4, cv.CV_32S); inv.delete(); ce.delete();
+    const S = st.data32S, c = st.cols, H = lab.data32S, hole = new Uint8Array(nc), owner = new Int32Array(nc);
+    for (let q = 1; q < nc; q++) { const o = q * c, x = S[o + cv.CC_STAT_LEFT], y = S[o + cv.CC_STAT_TOP]; hole[q] = x > 0 && y > 0 && x + S[o + cv.CC_STAT_WIDTH] < w && y + S[o + cv.CC_STAT_HEIGHT] < h ? 1 : 0; }
+    // a hole belongs to the line on its left edge (2 px over: the dilation)
+    for (let k = 2; k < N; k++) { const q = H[k]; if (hole[q] && !owner[q] && L[k - 2]) owner[q] = L[k - 2]; }
+    const inside = new Float64Array(parts.nl), area = new Float64Array(parts.nl), out = new Uint8Array(parts.nl);
+    const x0 = new Int32Array(parts.nl).fill(w), x1 = new Int32Array(parts.nl), y0 = new Int32Array(parts.nl).fill(h), y1 = new Int32Array(parts.nl);
+    for (let q = 1; q < nc; q++) if (hole[q] && owner[q]) inside[owner[q]] += S[q * c + cv.CC_STAT_AREA];
+    lab.delete(); st.delete();
+    for (let y = 0, k = 0; y < h; y++) for (let x = 0; x < w; x++, k++) { const l = L[k]; if (!l) continue; area[l]++; if (x < x0[l]) x0[l] = x; if (x > x1[l]) x1[l] = x; if (y < y0[l]) y0[l] = y; if (y > y1[l]) y1[l] = y; }
+    for (let l = 1; l < parts.nl; l++) {
+      const bw = x1[l] - x0[l] + 1, bh = y1[l] - y0[l] + 1;
+      if (inside[l] >= LINE_RING[1] * area[l] && inside[l] + area[l] >= LINE_RING[0] * bw * bh && Math.max(bw, bh) <= LINE_RING[2] * Math.min(bw, bh)) out[l] = 1;
+    }
+    return out;
   }
   /** Each part's mean of a map. */
   function partMeans(parts, m) {
@@ -2455,6 +2585,7 @@
         if (mf[l] >= LINE_UPF) { if (!texture) isU[l] = 1; }      // the sharper version of a part (texture in focus: left alone)
         else if (ms[l] >= LINE_SHOWN && !(texture && mr[l] >= LINE_TEXR)) isG[l] = 1;
       }
+      if (isG.some(v => v)) { const ring = closedParts(cv, parts, lw, lh); for (let l = 1; l < parts.nl; l++) if (ring[l]) isG[l] = 0; }
       const g = new Float32Array(N), u = new Uint8Array(N);
       for (let k = 0; k < N; k++) { const l = parts.L[k]; if (isG[l]) g[k] = cand[k]; if (isU[l]) u[k] = 1; }
       ghost[i] = g; up[i] = u;
@@ -2530,13 +2661,13 @@
     const silkEv = silk ? [] : null, silkMaps = silk ? [] : null;
     // --- weights from relative sharpness, computed at half size (weights are smooth) ---
     const hw = Math.ceil(W / 2), hh = Math.ceil(H / 2), half = new cv.Size(hw, hh);
-    const Fh = [], texMax = new Float32Array(W * H), N = hw * hh, meanHalf = new Float32Array(N);
+    const Fh = [], trust = [], texMax = new Float32Array(W * H), N = hw * hh, meanHalf = new Float32Array(N);
     for (let i = 0; i < n; i++) {
       // grey copy made on the fly (keeps memory down on phones)
       const im = unpark(cv, imgs8[i]), gray = toGray(cv, im); im.delete();
-      // focusMeasure(gray, 4) and focusMeasure(gray, 2), sharing the squared Laplacian
-      const [f, f2] = focusMeasures(cv, gray, [4, 2]);
-      const s = new cv.Mat(); cv.resize(f, s, half, 0, 0, cv.INTER_AREA); f.delete(); Fh.push(s);
+      // how much detail it has, grain aside, for the weights; and its fine texture, for the texture mask
+      const dm = detailMap(cv, gray); Fh.push(dm.F); trust.push(dm.trust);
+      const f2 = focusMeasure(cv, gray, 2);
       const T = f2.data32F, V = pdata(valid[i]);
       for (let k = 0; k < T.length; k++) if (V[k] && T[k] > texMax[k]) texMax[k] = T[k];
       f2.delete();
@@ -2627,7 +2758,7 @@
           const w = Wt[k]; A[p] += w * C[p]; A[p + 1] += w * C[p + 1]; A[p + 2] += w * C[p + 2];
         }
         if (L < FINE) {
-          const e = bandEnergy(cv, lp[L]), E = e.data32F, C2 = lp[L].data32F;
+          const e = bandDetail(cv, lp[L], trust[i][L]), E = e.data32F, C2 = lp[L].data32F;
           const G = gg[L].data32F, BE = bestE[L], BC = bestC[L];
           // noise of this band: the typical detail where this photo is out of focus
           if (!stats) {                                  // (a strip has the whole frame's noise already)
@@ -2660,7 +2791,7 @@
       const lp = lapPyr(cv, f, FINE);
       const gg = ghostPyr(i);
       for (let L = 0; L < FINE; L++) {
-        const e = bandEnergy(cv, lp[L]), E = e.data32F, C = lp[L].data32F, G = gg[L].data32F;
+        const e = bandDetail(cv, lp[L], trust[i][L]), E = e.data32F, C = lp[L].data32F, G = gg[L].data32F;
         const BE = bestE[L], BC = bestC[L], NU = num[L], DE = den[L];
         const lim = ROBUST * (isFinite(noise[L]) ? Math.max(noise[L], 1e-4) : 0.01);
         for (let k = 0, p = 0; k < E.length; k++, p += 3) {
@@ -3250,7 +3381,13 @@
         let against = prev;
         if (prev !== ref) {
           const d = homography(cv, gray(cur), gray(ref), mask, mask, feats, cur, ref, pre);
-          if (d.inliers > 1.5 * h.inliers || (h.rough && !d.rough && d.inliers >= 20)) { Hm = d.H; best = d.inliers; pairs = { src: d.src || [], dst: d.dst || [] }; h = d; against = ref; }
+          // Lined up through the photo before it, or straight onto the reference? The focus order mixes
+          // photos of different moments, so the one before may show the subject somewhere else and
+          // hand that on (twoburst: the reference's own burst lined up through the other one, legs
+          // smeared). Where both have a solid match, the one that fits the reference better is used.
+          const solid = !h.rough && !d.rough && d.inliers >= 40;
+          const fits = solid && lineupScore(cv, gray(cur), gray(ref), d.H, mask, big, pre) > lineupScore(cv, gray(cur), gray(ref), Hm, mask, big, pre) + FIT_CLEAR;
+          if (solid ? fits : (d.inliers > 1.5 * h.inliers || (h.rough && !d.rough && d.inliers >= 20))) { Hm = d.H; best = d.inliers; pairs = { src: d.src || [], dst: d.dst || [] }; h = d; against = ref; }
         }
         // fine-tuned now only where the plan needs it settled (a rough fit, few matches); otherwise
         // after the plan, and only if the photo is kept (stackFrames, 3a'')
@@ -3585,7 +3722,7 @@
 
   /** for helper workers: run tasks against their own handle on the shared scratch storage */
   function useStore(store) { STORE = store || MEM_STORE; }
-  const api = { stackFrames, planSize, heapNeedMiB, scratchNeedMiB, tasks, useStore, refCacheFree };
+  const api = { id: ID, stackFrames, planSize, heapNeedMiB, scratchNeedMiB, tasks, useStore, refCacheFree };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.SalticidStacker = api;
 })(typeof self !== 'undefined' ? self : this);
